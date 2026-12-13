@@ -23,15 +23,25 @@ Rex の外で起動した場合は、その場で Helix を開き、終了する
 
 ## 必要なもの
 
-- macOS
+- macOS（Homebrew で入れる場合は Apple Silicon の Mac）
 - [Nerd Font](https://www.nerdfonts.com)（アイコンの表示）
-- [Helix](https://helix-editor.com)（`hx`）
-- [ripgrep](https://github.com/BurntSushi/ripgrep)（`rg`、検索）
+- [Helix](https://helix-editor.com)（`hx`。Homebrew で入れる場合は一緒に入ります）
+- [ripgrep](https://github.com/BurntSushi/ripgrep)（`rg`、検索。同上）
 - git（変更状態の表示）
 - leaf（`g D` の差分表示、任意）
 - `trash` コマンド（任意。なければ `~/.Trash` へ直接移動します）
 
 ## インストール
+
+Homebrew で入れるのが簡単です。ビルド済みのバイナリが入ります。
+
+        % brew install seagirl/tap/krug
+
+更新は次のとおりです。
+
+        % brew upgrade krug
+
+ソースからビルドする場合は Rust が必要です。
 
         % cargo install --git https://github.com/seagirl/krug
 
