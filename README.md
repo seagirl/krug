@@ -1,0 +1,155 @@
+# NAME
+
+krug - Rex のペインと連携するツリー型ファイラ
+
+# SYNOPSIS
+
+        % krug
+        % krug ~/src/my-project
+
+# DESCRIPTION
+
+krug はターミナルで動くツリー型のファイラです。<br />
+Rex のペインと連携し、左にツリー、右に [Helix](https://helix-editor.com) という VSCode のような配置でコードを読み書きできます。
+
+- ツリーを開閉しながらファイルを選び、右のペインの Helix で開く
+- Shift+Enter で Helix のペインを下に増やしていく
+- ファイル名検索、内容検索、git の変更ファイル一覧
+- 新規作成、名前の変更、削除、コピー、移動
+
+といった特徴があります。<br />
+<br />
+Rex の外で起動した場合は、その場で Helix を開き、終了するとツリーに戻ります。
+
+## 必要なもの
+
+- macOS
+- [Nerd Font](https://www.nerdfonts.com)（アイコンの表示）
+- [Helix](https://helix-editor.com)（`hx`）
+- [ripgrep](https://github.com/BurntSushi/ripgrep)（`rg`、検索）
+- git（変更状態の表示）
+- leaf（`g D` の差分表示、任意）
+- `trash` コマンド（任意。なければ `~/.Trash` へ直接移動します）
+
+## インストール
+
+        % cargo install --git https://github.com/seagirl/krug
+
+もしくは
+
+        % git clone https://github.com/seagirl/krug.git
+        % cd krug
+        % cargo build --release
+        % cp target/release/krug /usr/local/bin/
+
+## 起動
+
+引数にフォルダを渡すとそこをルートにします。省略するとカレントディレクトリです。
+
+        % krug [DIR]
+
+## Rex との連携
+
+Rex のペインの中で起動すると、ファイルを開く操作が Rex のペイン操作になります。
+
+- Enter で開くと、ツリーの右に Helix のペインを作ります。2 回目以降は同じ Helix にファイルを送ります
+- Shift+Enter で開くと、Helix の下に新しいペインを作ります
+- クリックで開いた場合、フォーカスはツリーに残ります
+- krug を再起動しても、残っている Helix のペインをそのまま使います
+- `Q` で終了すると、krug が開いた Helix もまとめて閉じます
+
+## キー操作
+
+`?` を押すと、同じ一覧を画面に表示します。
+
+### 移動
+
+| キー | 動作 |
+|---|---|
+| `j` / `k` | 上下に移動（`↑` `↓` も可） |
+| `h` / `l` | フォルダを閉じる / 開く（`←` `→` も可） |
+| `g g` / `G` | 先頭 / 末尾へ |
+| `PageUp` / `PageDown` | 1 画面ぶん移動 |
+
+### 開く
+
+| キー | 動作 |
+|---|---|
+| `Enter` | ファイルを開く / フォルダを開閉 |
+| `Shift+Enter` / `o` | 下のペインに開く |
+| クリック | 開く（フォーカスはツリーに残す） |
+
+### 検索
+
+| キー | 動作 |
+|---|---|
+| `s` / `/` | ファイル名で検索 |
+| `S` | ファイルの内容を検索 |
+| `g c` | git の変更ファイル一覧 |
+| `g D` | leaf で差分を見る |
+
+検索中は文字を打つと絞り込み、`Enter` で開き、`Esc` でツリーに戻ります。
+
+### 選択
+
+| キー | 動作 |
+|---|---|
+| `Space` | 選択 / 解除して下へ |
+| `v` | 範囲選択の開始 / 終了 |
+| `Esc` | 選択を解除（選択がなければコピー・切り取りを取消） |
+
+### ファイル操作
+
+選択があれば、選択したもの全部に適用します。
+
+| キー | 動作 |
+|---|---|
+| `a` | 新規作成（末尾に `/` を付けるとフォルダ） |
+| `r` | 名前の変更 |
+| `d` / `D` | ゴミ箱へ移動 / 完全に削除 |
+| `y` / `x` | コピー / 切り取り |
+| `p` | 貼り付け（同名があれば `name_1` のように番号を付けます） |
+| `Y` / `X` | コピー・切り取りを取消 |
+
+### パスをコピー
+
+| キー | 動作 |
+|---|---|
+| `c c` | パス |
+| `c d` | 親フォルダのパス |
+| `c f` | ファイル名 |
+| `c n` | 拡張子なしの名前 |
+
+### その他
+
+| キー | 動作 |
+|---|---|
+| `.` | 隠しファイルの表示切り替え |
+| `R` | 再読み込み |
+| `?` | 操作の説明 |
+| `q` | 終了 |
+| `Q` | Helix も閉じて終了 |
+
+## 表示
+
+ファイル名は git の状態で色が変わり、右端に印が付きます。
+
+| 印 | 状態 |
+|---|---|
+| `M` | 変更あり |
+| `A` | 追加 |
+| `U` | 未追跡 |
+| `D` | 削除 |
+| `!` | 競合 |
+| `•` | 中に変更のあるフォルダ |
+
+# LICENSE
+
+Copyright (C) Takuho Yoshizu.
+
+This software is free software; you can redistribute it and/or modify
+it under the same terms as Perl itself.
+
+# AUTHOR
+
+Takuho Yoshizu <yoshizu@s2factory.co.jp>
