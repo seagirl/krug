@@ -1,0 +1,475 @@
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
+
+use std::path::PathBuf;
+
+use crate::app::{App, Prompt};
+use crate::git::Kind;
+use crate::icons;
+use crate::input::Input;
+use crate::search::{Hit, Mode};
+use crate::tree::Row;
+
+const BADGE_WIDTH: u16 = 3;
+
+const HELP: &[(&str, &str)] = &[
+    ("", "移動"),
+    ("j / k", "上下に移動（↑ ↓ も可）"),
+    ("h / l", "フォルダを閉じる / 開く（← → も可）"),
+    ("g g / G", "先頭 / 末尾へ"),
+    ("PageUp/Down", "1 画面ぶん移動"),
+    ("", "開く"),
+    ("Enter", "ファイルを開く / フォルダを開閉"),
+    ("S-Enter / o", "下のペインに開く"),
+    ("クリック", "開く（フォーカスはツリーに残す）"),
+    ("", "検索"),
+    ("s / /", "ファイル名で検索"),
+    ("S", "ファイルの内容を検索"),
+    ("g c", "git の変更ファイル一覧"),
+    ("g D", "leaf で差分を見る"),
+    ("", "選択"),
+    ("Space", "選択 / 解除して下へ"),
+    ("v", "範囲選択の開始 / 終了"),
+    ("Esc", "選択を解除（選択がなければコピー・切り取りを取消）"),
+    ("", "ファイル操作（選択があれば全部に適用）"),
+    ("a", "新規作成（末尾に / でフォルダ）"),
+    ("r", "名前の変更"),
+    ("d / D", "ゴミ箱へ移動 / 完全に削除"),
+    ("y / x", "コピー / 切り取り"),
+    ("p", "貼り付け"),
+    ("Y / X", "コピー・切り取りを取消"),
+    ("", "パスをコピー"),
+    ("c c", "パス"),
+    ("c d", "親フォルダのパス"),
+    ("c f", "ファイル名"),
+    ("c n", "拡張子なしの名前"),
+    ("", "その他"),
+    (".", "隠しファイルの表示切り替え"),
+    ("R", "再読み込み"),
+    ("?", "この説明"),
+    ("q", "終了"),
+    ("Q", "Helix も閉じて終了"),
+];
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+    app.height = body.height as usize;
+    app.body_top = body.y;
+
+    if let Some(offset) = app.help {
+        let offset = offset.min(HELP.len().saturating_sub(app.height));
+        app.help = Some(offset);
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let dim = Style::new().fg(Color::DarkGray);
+        frame.render_widget(Paragraph::new(Line::styled(" 操作の説明", bold)), header);
+        for (area, (keys, text)) in lines(body).zip(HELP.iter().skip(offset)) {
+            let line = if keys.is_empty() {
+                Line::styled(format!(" {text}"), bold.fg(Color::Blue))
+            } else {
+                Line::from(vec![
+                    Span::styled(format!("  {keys:<12}"), Style::new().fg(Color::Yellow)),
+                    Span::raw(*text),
+                ])
+            };
+            frame.render_widget(Paragraph::new(line), area);
+        }
+        frame.render_widget(
+            Paragraph::new(Line::styled(" j/k: スクロール  それ以外のキー: 閉じる", dim)),
+            footer,
+        );
+        return;
+    }
+
+    if app.searching {
+        app.search.view.clamp(app.search.hits.len(), app.height);
+        frame.render_widget(Paragraph::new(search_header(app)), header);
+        let view = &app.search.view;
+        let visible = app.search.hits.iter().enumerate().skip(view.offset);
+        for (area, (index, hit)) in lines(body).zip(visible) {
+            let change = (app.search.mode == Mode::Changes)
+                .then(|| {
+                    let path = app.search.path_of(hit);
+                    let is_dir = path.is_dir();
+                    app.git.kind(&path, is_dir).map(|kind| (kind, is_dir))
+                })
+                .flatten();
+            draw_hit(frame, hit, change, index == view.cursor, area);
+        }
+        frame.render_widget(Paragraph::new(search_footer(app)), footer);
+        return;
+    }
+
+    app.view.clamp(app.tree.rows().len(), app.height);
+    frame.render_widget(Paragraph::new(tree_header(app)), header);
+    let visible = app.tree.rows().iter().enumerate().skip(app.view.offset);
+    for (area, (index, row)) in lines(body).zip(visible) {
+        let kind = app.git.kind(&row.path, row.is_dir);
+        let mark = match &app.yanked {
+            Some((paths, cut)) if paths.contains(&row.path) => {
+                Some(if *cut { Color::Red } else { Color::Green })
+            }
+            _ if app.marked.contains(&row.path) => Some(Color::Yellow),
+            _ => None,
+        };
+        draw_row(frame, row, kind, mark, index == app.view.cursor, area);
+    }
+    frame.render_widget(Paragraph::new(tree_footer(app)), footer);
+}
+
+fn lines(body: Rect) -> impl Iterator<Item = Rect> {
+    (0..body.height).map(move |line| Rect {
+        y: body.y + line,
+        height: 1,
+        ..body
+    })
+}
+
+fn row_style(selected: bool) -> Style {
+    if selected {
+        Style::new().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::new()
+    }
+}
+
+fn draw_row(
+    frame: &mut Frame,
+    row: &Row,
+    kind: Option<Kind>,
+    mark: Option<Color>,
+    selected: bool,
+    area: Rect,
+) {
+    let mut guides = String::new();
+    for ended in &row.ended {
+        guides.push_str(if *ended { "  " } else { "│ " });
+    }
+    guides.push_str(if row.last { "└╴" } else { "├╴" });
+    let (icon, icon_color) = if row.is_dir {
+        icons::directory(row.expanded)
+    } else {
+        icons::file(&row.name)
+    };
+    let name_style = match kind {
+        Some(kind) => Style::new().fg(kind_color(kind)),
+        None => Style::new(),
+    };
+    let base = row_style(selected);
+    let line = Line::from(vec![
+        match mark {
+            Some(color) => Span::styled("▌", Style::new().fg(color)),
+            None => Span::raw(" "),
+        },
+        Span::styled(guides, Style::new().fg(Color::DarkGray)),
+        Span::styled(format!("{icon} "), Style::new().fg(icon_color)),
+        Span::styled(row.name.as_str(), name_style),
+    ]);
+    frame.render_widget(Paragraph::new(line).style(base), area);
+
+    if let Some(kind) = kind {
+        draw_badge(frame, kind, row.is_dir, base, area);
+    }
+}
+
+fn draw_hit(
+    frame: &mut Frame,
+    hit: &Hit,
+    change: Option<(Kind, bool)>,
+    selected: bool,
+    area: Rect,
+) {
+    let (directory, name) = match hit.relative.rsplit_once('/') {
+        Some((directory, name)) => (directory, name),
+        None => ("", hit.relative.as_str()),
+    };
+    let is_dir = change.is_some_and(|(_, is_dir)| is_dir);
+    let (icon, icon_color) = if is_dir {
+        icons::directory(false)
+    } else {
+        icons::file(name)
+    };
+    let name_style = match change {
+        Some((kind, _)) => Style::new().fg(kind_color(kind)),
+        None => Style::new(),
+    };
+    let base = row_style(selected);
+    let line = Line::from(vec![
+        Span::styled(format!(" {icon} "), Style::new().fg(icon_color)),
+        Span::styled(name, name_style),
+        Span::styled(format!("  {directory}"), Style::new().fg(Color::DarkGray)),
+    ]);
+    frame.render_widget(Paragraph::new(line).style(base), area);
+    if let Some((kind, _)) = change {
+        draw_badge(frame, kind, false, base, area);
+    }
+}
+
+fn draw_badge(frame: &mut Frame, kind: Kind, is_dir: bool, base: Style, area: Rect) {
+    let Some(badge) = kind_badge(kind, is_dir) else {
+        return;
+    };
+    if area.width <= BADGE_WIDTH {
+        return;
+    }
+    let badge_area = Rect {
+        x: area.x + area.width - BADGE_WIDTH,
+        width: BADGE_WIDTH,
+        ..area
+    };
+    frame.render_widget(
+        Paragraph::new(Line::styled(
+            format!(" {badge} "),
+            Style::new().fg(kind_color(kind)),
+        ))
+        .style(base),
+        badge_area,
+    );
+}
+
+fn kind_color(kind: Kind) -> Color {
+    match kind {
+        Kind::Modified => Color::Yellow,
+        Kind::Added | Kind::Untracked => Color::Green,
+        Kind::Deleted | Kind::Conflict => Color::Red,
+        Kind::Ignored => Color::DarkGray,
+    }
+}
+
+fn kind_badge(kind: Kind, is_dir: bool) -> Option<&'static str> {
+    match kind {
+        Kind::Ignored => None,
+        _ if is_dir => Some("•"),
+        Kind::Modified => Some("M"),
+        Kind::Added => Some("A"),
+        Kind::Untracked => Some("U"),
+        Kind::Deleted => Some("D"),
+        Kind::Conflict => Some("!"),
+    }
+}
+
+fn tree_header(app: &App) -> Line<'_> {
+    let root = app.tree.root();
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let Some(prompt) = &app.prompt else {
+        let title = root
+            .file_name()
+            .map_or_else(|| root.to_string_lossy(), |name| name.to_string_lossy());
+        let mut spans = vec![Span::styled(format!(" {title}"), bold)];
+        if !app.marked.is_empty() {
+            let mode = if app.visual.is_some() { " (範囲選択中)" } else { "" };
+            spans.push(Span::styled(
+                format!("  {} 件選択{mode}", app.marked.len()),
+                Style::new().fg(Color::Yellow),
+            ));
+        }
+        return Line::from(spans);
+    };
+    let name = |paths: &[PathBuf]| match paths {
+        [path] => path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+        _ => format!("{} 件", paths.len()),
+    };
+    match prompt {
+        Prompt::Create { base, input } => {
+            let base = base.strip_prefix(root).unwrap_or(base);
+            let mut base = base.to_string_lossy().into_owned();
+            if !base.is_empty() {
+                base.push('/');
+            }
+            let mut spans = vec![
+                Span::styled(" 新規作成: ", bold),
+                Span::styled(base, Style::new().fg(Color::DarkGray)),
+            ];
+            spans.extend(input_spans(input));
+            Line::from(spans)
+        }
+        Prompt::Rename { input, .. } => {
+            let mut spans = vec![Span::styled(" 名前変更: ", bold)];
+            spans.extend(input_spans(input));
+            Line::from(spans)
+        }
+        Prompt::Trash { paths } => Line::styled(
+            format!(" ゴミ箱へ移動しますか？ {} (y/N)", name(paths)),
+            bold.fg(Color::Yellow),
+        ),
+        Prompt::Delete { paths } => Line::styled(
+            format!(" 完全に削除しますか？ {} (y/N)", name(paths)),
+            bold.fg(Color::Red),
+        ),
+    }
+}
+
+fn input_spans(input: &Input) -> [Span<'_>; 3] {
+    let (before, after) = input.split();
+    let cursor_end = after.chars().next().map_or(0, char::len_utf8);
+    let (cursor, rest) = after.split_at(cursor_end);
+    [
+        Span::raw(before),
+        Span::styled(
+            if cursor.is_empty() { " " } else { cursor },
+            Style::new().add_modifier(Modifier::REVERSED),
+        ),
+        Span::raw(rest),
+    ]
+}
+
+fn tree_footer(app: &App) -> Line<'_> {
+    let dim = Style::new().fg(Color::DarkGray);
+    match &app.prompt {
+        Some(Prompt::Create { .. }) => {
+            return Line::styled(" 末尾に / を付けるとフォルダ  Enter: 作成  Esc: 取消", dim)
+        }
+        Some(Prompt::Rename { .. }) => return Line::styled(" Enter: 変更  Esc: 取消", dim),
+        Some(Prompt::Trash { .. } | Prompt::Delete { .. }) => {
+            return Line::styled(" y: 実行  それ以外のキー: 取消", dim)
+        }
+        None => {}
+    }
+    match app.pending {
+        Some('g') => return Line::styled(" g: 先頭へ  c: 変更ファイル一覧  D: leaf で差分", dim),
+        Some(_) => {
+            return Line::styled(" c: パス  d: フォルダのパス  f: ファイル名  n: 拡張子なしの名前", dim)
+        }
+        None => {}
+    }
+    match &app.notice {
+        Some(notice) => Line::styled(notice.as_str(), Style::new().fg(Color::Yellow)),
+        None => Line::styled(
+            " ?: 操作の説明  s: 検索  Space: 選択  q: 終了",
+            dim,
+        ),
+    }
+}
+
+fn search_header(app: &App) -> Line<'_> {
+    let search = &app.search;
+    let label = match search.mode {
+        Mode::Name => " 名前検索: ",
+        Mode::Content => " 内容検索: ",
+        Mode::Changes => " 変更ファイル: ",
+    };
+    let status = if search.busy {
+        "  検索中…".to_string()
+    } else {
+        format!("  {} 件", search.hits.len())
+    };
+    Line::from(vec![
+        Span::styled(label, Style::new().add_modifier(Modifier::BOLD)),
+        Span::raw(search.query.as_str()),
+        Span::raw("█"),
+        Span::styled(status, Style::new().fg(Color::DarkGray)),
+    ])
+}
+
+fn search_footer(app: &App) -> Line<'_> {
+    let search = &app.search;
+    if let Some(error) = &search.error {
+        return Line::styled(format!(" {error}"), Style::new().fg(Color::Red));
+    }
+    if let Some(notice) = &app.notice {
+        return Line::styled(notice.as_str(), Style::new().fg(Color::Yellow));
+    }
+    match search.selected() {
+        Some(Hit {
+            line: Some(line),
+            text,
+            ..
+        }) => Line::from(vec![
+            Span::styled(format!(" {line}: "), Style::new().fg(Color::DarkGray)),
+            Span::raw(text.as_str()),
+        ]),
+        _ => Line::styled(
+            " Enter: 開く  S-Enter: 下に開く  ↑↓: 選択  Esc: 戻る",
+            Style::new().fg(Color::DarkGray),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+
+    use super::*;
+    use crate::tree::tests::fixture;
+    use crate::tree::Tree;
+
+    fn render(app: &mut App) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(30, 7)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(30)
+            .map(|cells| {
+                let line: String = cells.iter().map(|cell| cell.symbol()).collect();
+                line.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn renders_guides_icons_and_records_the_viewport() {
+        let mut app = App::new(Tree::new(fixture("render")));
+        let lines = render(&mut app);
+        assert!(lines[0].starts_with(" krug-test-"));
+        assert_eq!(
+            lines[1..5],
+            [
+                " ├╴\u{f15c} A.txt",
+                " ├╴\u{f15c} b.txt",
+                " ├╴\u{f07b} Docs",
+                " └╴\u{f07b} src"
+            ]
+        );
+        assert_eq!((app.height, app.body_top), (5, 1));
+
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::End);
+        let lines = render(&mut app);
+        assert_eq!(
+            lines[3..6],
+            [
+                " └╴\u{f07c} src",
+                "   ├╴\u{f07b} deep",
+                "   └╴\u{e7a8} main.rs"
+            ]
+        );
+    }
+
+    #[test]
+    fn renders_search_results() {
+        let mut app = App::new(Tree::new(fixture("render-search")));
+        press(&mut app, KeyCode::Char('S'));
+        press(&mut app, KeyCode::Char('a'));
+        app.search.busy = false;
+        app.search.hits = vec![Hit {
+            relative: "src/main.rs".to_string(),
+            line: Some(12),
+            text: "fn main() {".to_string(),
+        }];
+        let lines = render(&mut app);
+        assert_eq!(lines[0].replace(' ', ""), "内容検索:a█1件");
+        assert_eq!(lines[1], " \u{e7a8} main.rs  src");
+        assert_eq!(lines[6], " 12: fn main() {");
+    }
+}
