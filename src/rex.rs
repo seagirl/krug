@@ -4,6 +4,8 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
+use crate::preview;
+
 pub const EDITOR: &str = "hx";
 pub const DIFF: [&str; 2] = ["leaf", "diff"];
 
@@ -54,18 +56,39 @@ impl Rex {
         self.split_main(location, focus)
     }
 
-    pub fn diff(&self) -> Result<()> {
-        let command = DIFF.map(OsStr::new);
-        let label = format!("{}-diff", self.main);
+    pub fn preview_state(&self, path: &Path) -> Result<Option<PathBuf>> {
+        let state = std::env::temp_dir().join(format!("{}-preview", self.main));
+        let queue = preview::queue_path(&state);
+        preview::request(&queue, path)?;
+        if send(&format!("{}-preview", self.main), "q")? {
+            return Ok(None);
+        }
+        let _ = std::fs::remove_file(&queue);
+        preview::request(&state, path)?;
+        Ok(Some(state))
+    }
+
+    pub fn run_below(&self, name: &str, command: &[&OsStr]) -> Result<()> {
+        let label = format!("{}-{name}", self.main);
         for anchor in self.stacked.iter().rev().chain([&self.main]) {
-            if self.split(anchor, "below", &label, &command, true)?.is_ok() {
+            if self.split(anchor, "below", &label, command, true)?.is_ok() {
                 return Ok(());
             }
         }
-        if let Err(message) = self.split(&self.block, "right", &label, &command, true)? {
+        if let Err(message) = self.split(&self.block, "right", &label, command, true)? {
             bail!("{message}");
         }
         Ok(())
+    }
+
+    pub fn reload_all(&self) -> bool {
+        let mut reloaded = false;
+        for label in self.stacked.iter().chain([&self.main]) {
+            if matches!(send(label, "\x1b"), Ok(true)) {
+                reloaded |= matches!(send(label, ":reload-all\r"), Ok(true));
+            }
+        }
+        reloaded
     }
 
     pub fn close_all(&self) {
@@ -77,6 +100,13 @@ impl Rex {
     }
 
     fn split_main(&self, location: &OsStr, focus: bool) -> Result<()> {
+        let command = [OsStr::new(EDITOR), location];
+        for name in ["preview", "diff"] {
+            let anchor = format!("{}-{name}", self.main);
+            if self.split(&anchor, "above", &self.main, &command, focus)?.is_ok() {
+                return Ok(());
+            }
+        }
         if let Err(message) = self.split(&self.block, "right", &self.main, &[OsStr::new(EDITOR), location], focus)? {
             bail!("{message}");
         }

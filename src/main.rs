@@ -5,6 +5,7 @@ mod icons;
 mod input;
 mod list;
 mod ops;
+mod preview;
 mod rex;
 mod search;
 mod tree;
@@ -86,7 +87,13 @@ impl GitWorker {
 }
 
 fn main() -> Result<()> {
-    let root = match std::env::args_os().nth(1) {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    if first.as_deref() == Some(OsStr::new(preview::FLAG)) {
+        let state = args.next().context("プレビューの状態ファイルが指定されていません")?;
+        return preview::run(Path::new(&state));
+    }
+    let root = match first {
         Some(arg) => PathBuf::from(arg),
         None => std::env::current_dir().context("現在のディレクトリを取得できません")?,
     };
@@ -187,24 +194,48 @@ fn run(
                         dirty = true;
                     }
                     None => {
-                        run_inline(screen, cwd, rex::EDITOR, &location, app)?;
+                        run_inline(screen, cwd, &[OsStr::new(rex::EDITOR), &location], app)?;
                         refresh = true;
                     }
                 }
             }
-            Action::Diff => match rex {
-                Some(rex) => {
-                    if let Err(error) = rex.diff() {
-                        app.notice =
-                            Some(format!(" leaf を開けません: {error:#}").replace('\n', " "));
+            Action::Reload => {
+                let reloaded = rex.as_ref().is_some_and(Rex::reload_all);
+                app.notice = Some(if reloaded {
+                    " Helix を読み直しました".to_string()
+                } else {
+                    " 読み直す Helix のペインがありません".to_string()
+                });
+                dirty = true;
+            }
+            Action::Diff => {
+                let command = rex::DIFF.map(OsStr::new);
+                refresh |= run_tool(screen, rex.as_ref(), cwd, "diff", &command, app)?;
+                dirty = true;
+            }
+            Action::Preview(path) => {
+                dirty = true;
+                let state = match rex {
+                    Some(rex) => match rex.preview_state(&path) {
+                        Ok(Some(state)) => Some(state),
+                        Ok(None) => continue,
+                        Err(error) => {
+                            app.notice = Some(format!(" プレビューを開けません: {error:#}"));
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                let exe = std::env::current_exe().context("krug の場所を取得できません")?;
+                let command = match &state {
+                    Some(state) => [exe.as_os_str(), OsStr::new(preview::FLAG), state.as_os_str()],
+                    None => {
+                        let [program, flag] = preview::PROGRAM.map(OsStr::new);
+                        [program, flag, path.as_os_str()]
                     }
-                    dirty = true;
-                }
-                None => {
-                    run_inline(screen, cwd, rex::DIFF[0], OsStr::new(rex::DIFF[1]), app)?;
-                    refresh = true;
-                }
-            },
+                };
+                refresh |= run_tool(screen, rex.as_ref(), cwd, "preview", &command, app)?;
+            }
         }
         if app.tick() {
             dirty = true;
@@ -225,18 +256,35 @@ fn run(
     }
 }
 
-fn run_inline(
-    screen: &mut Screen,
-    cwd: &Path,
-    program: &str,
-    arg: &OsStr,
-    app: &mut App,
-) -> Result<()> {
+fn run_inline(screen: &mut Screen, cwd: &Path, command: &[&OsStr], app: &mut App) -> Result<()> {
     screen.leave();
-    let status = Command::new(program).arg(arg).current_dir(cwd).status();
+    let status = Command::new(command[0])
+        .args(&command[1..])
+        .current_dir(cwd)
+        .status();
     *screen = Screen::enter()?;
     if let Err(error) = status {
+        let program = command[0].to_string_lossy();
         app.notice = Some(format!(" {program} を起動できません: {error}"));
     }
     Ok(())
+}
+
+fn run_tool(
+    screen: &mut Screen,
+    rex: Option<&Rex>,
+    cwd: &Path,
+    name: &str,
+    command: &[&OsStr],
+    app: &mut App,
+) -> Result<bool> {
+    let Some(rex) = rex else {
+        run_inline(screen, cwd, command, app)?;
+        return Ok(true);
+    };
+    if let Err(error) = rex.run_below(name, command) {
+        let program = command[0].to_string_lossy();
+        app.notice = Some(format!(" {program} を開けません: {error:#}").replace('\n', " "));
+    }
+    Ok(false)
 }

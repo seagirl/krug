@@ -4,9 +4,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::app::{App, Prompt};
+use crate::app::{App, Drag, Prompt};
 use crate::git::Kind;
 use crate::icons;
 use crate::input::Input;
@@ -24,12 +24,15 @@ const HELP: &[(&str, &str)] = &[
     ("", "開く"),
     ("Enter", "ファイルを開く / フォルダを開閉"),
     ("S-Enter / o", "下のペインに開く"),
+    ("m", "Markdown を glow でプレビュー"),
     ("クリック", "開く（フォーカスはツリーに残す）"),
+    ("ドラッグ", "フォルダへ移動（離すと確認が出る）"),
     ("", "検索"),
     ("s / /", "ファイル名で検索"),
     ("S", "ファイルの内容を検索"),
     ("g c", "git の変更ファイル一覧"),
     ("g D", "leaf で差分を見る"),
+    ("g r", "Helix で開いているファイルを読み直す"),
     ("", "選択"),
     ("Space", "選択 / 解除して下へ"),
     ("v", "範囲選択の開始 / 終了"),
@@ -119,7 +122,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             _ if app.marked.contains(&row.path) => Some(Color::Yellow),
             _ => None,
         };
-        draw_row(frame, row, kind, mark, index == app.view.cursor, area);
+        let (mark, highlighted) = match &app.drag {
+            Some(Drag {
+                path,
+                target: Some(target),
+            }) => (
+                if *path == row.path { Some(Color::Magenta) } else { mark },
+                *target == row.path,
+            ),
+            _ => (mark, index == app.view.cursor),
+        };
+        draw_row(frame, row, kind, mark, highlighted, area);
     }
     frame.render_widget(Paragraph::new(tree_footer(app)), footer);
 }
@@ -255,9 +268,27 @@ fn kind_badge(kind: Kind, is_dir: bool) -> Option<&'static str> {
     }
 }
 
+fn display_dir(root: &Path, dir: &Path) -> String {
+    let shown = match dir.strip_prefix(root) {
+        Ok(relative) if !relative.as_os_str().is_empty() => relative,
+        _ => Path::new(root.file_name().unwrap_or(root.as_os_str())),
+    };
+    format!("{}/", shown.to_string_lossy())
+}
+
 fn tree_header(app: &App) -> Line<'_> {
     let root = app.tree.root();
     let bold = Style::new().add_modifier(Modifier::BOLD);
+    if let Some(Drag {
+        target: Some(target),
+        ..
+    }) = &app.drag
+    {
+        return Line::styled(
+            format!(" 移動先: {}", display_dir(root, target)),
+            bold.fg(Color::Magenta),
+        );
+    }
     let Some(prompt) = &app.prompt else {
         let title = root
             .file_name()
@@ -305,6 +336,10 @@ fn tree_header(app: &App) -> Line<'_> {
             format!(" 完全に削除しますか？ {} (y/N)", name(paths)),
             bold.fg(Color::Red),
         ),
+        Prompt::Move { paths, dir } => Line::styled(
+            format!(" 移動しますか？ {} → {} (y/N)", name(paths), display_dir(root, dir)),
+            bold.fg(Color::Yellow),
+        ),
     }
 }
 
@@ -329,13 +364,13 @@ fn tree_footer(app: &App) -> Line<'_> {
             return Line::styled(" 末尾に / を付けるとフォルダ  Enter: 作成  Esc: 取消", dim)
         }
         Some(Prompt::Rename { .. }) => return Line::styled(" Enter: 変更  Esc: 取消", dim),
-        Some(Prompt::Trash { .. } | Prompt::Delete { .. }) => {
+        Some(Prompt::Trash { .. } | Prompt::Delete { .. } | Prompt::Move { .. }) => {
             return Line::styled(" y: 実行  それ以外のキー: 取消", dim)
         }
         None => {}
     }
     match app.pending {
-        Some('g') => return Line::styled(" g: 先頭へ  c: 変更ファイル一覧  D: leaf で差分", dim),
+        Some('g') => return Line::styled(" g: 先頭へ  c: 変更ファイル一覧  D: leaf で差分  r: Helix を読み直す", dim),
         Some(_) => {
             return Line::styled(" c: パス  d: フォルダのパス  f: ファイル名  n: 拡張子なしの名前", dim)
         }

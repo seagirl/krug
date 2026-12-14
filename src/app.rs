@@ -30,6 +30,8 @@ pub enum Action {
     Open(Target),
     Refresh,
     Diff,
+    Reload,
+    Preview(PathBuf),
     Copy(String),
     Quit,
     QuitAll,
@@ -40,6 +42,12 @@ pub enum Prompt {
     Rename { path: PathBuf, input: Input },
     Trash { paths: Vec<PathBuf> },
     Delete { paths: Vec<PathBuf> },
+    Move { paths: Vec<PathBuf>, dir: PathBuf },
+}
+
+pub struct Drag {
+    pub path: PathBuf,
+    pub target: Option<PathBuf>,
 }
 
 impl Prompt {
@@ -49,6 +57,7 @@ impl Prompt {
             Self::Rename { .. } => "名前を変更できません",
             Self::Trash { .. } => "ゴミ箱へ移動できません",
             Self::Delete { .. } => "削除できません",
+            Self::Move { .. } => "移動できません",
         }
     }
 }
@@ -68,6 +77,7 @@ pub struct App {
     pub marked: BTreeSet<PathBuf>,
     pub visual: Option<(usize, BTreeSet<PathBuf>)>,
     pub help: Option<usize>,
+    pub drag: Option<Drag>,
     search_events: Receiver<SearchEvent>,
 }
 
@@ -90,6 +100,7 @@ impl App {
             marked: BTreeSet::new(),
             visual: None,
             help: None,
+            drag: None,
             search_events,
         }
     }
@@ -372,6 +383,20 @@ impl App {
         Action::Copy(lines.join("\n"))
     }
 
+    fn preview(&mut self) -> Action {
+        let Some(row) = self.selected() else {
+            return Action::Ignored;
+        };
+        let extension = row.path.extension().and_then(|extension| extension.to_str());
+        let markdown = extension
+            .is_some_and(|extension| ["md", "markdown", "mdx"].contains(&extension.to_lowercase().as_str()));
+        if row.is_dir || !markdown {
+            self.notice = Some(" Markdown のファイルではありません".to_string());
+            return Action::Redraw;
+        }
+        Action::Preview(row.path.clone())
+    }
+
     fn start_create(&mut self) {
         let base = self.target_dir();
         self.prompt = Some(Prompt::Create {
@@ -418,7 +443,7 @@ impl App {
                     }
                 }
             },
-            Some(Prompt::Trash { .. } | Prompt::Delete { .. }) => match code {
+            Some(Prompt::Trash { .. } | Prompt::Delete { .. } | Prompt::Move { .. }) => match code {
                 KeyCode::Char('y' | 'Y') => return self.submit(),
                 _ => self.prompt = None,
             },
@@ -450,8 +475,14 @@ impl App {
             }
             Prompt::Trash { paths } => paths.iter().try_for_each(|path| ops::trash(path)).map(|()| None),
             Prompt::Delete { paths } => paths.iter().try_for_each(|path| ops::delete(path)).map(|()| None),
+            Prompt::Move { paths, dir } => paths
+                .iter()
+                .try_fold(None, |_, path| ops::transfer(path, dir, true).map(Some)),
         };
-        let removal = matches!(prompt, Prompt::Trash { .. } | Prompt::Delete { .. });
+        let removal = matches!(
+            prompt,
+            Prompt::Trash { .. } | Prompt::Delete { .. } | Prompt::Move { .. }
+        );
         match result {
             Ok(created) => {
                 if removal {
@@ -549,6 +580,7 @@ impl App {
                     return Action::Redraw;
                 }
                 ('g', KeyCode::Char('D')) => return Action::Diff,
+                ('g', KeyCode::Char('r')) => return Action::Reload,
                 ('c', KeyCode::Char(kind @ ('c' | 'd' | 'f' | 'n'))) => {
                     return self.copy_path(kind)
                 }
@@ -580,6 +612,7 @@ impl App {
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Char('v') => self.toggle_visual(),
             KeyCode::Char('?') => self.help = Some(0),
+            KeyCode::Char('m') => return self.preview(),
             KeyCode::Char('p') => return self.paste(),
             KeyCode::Char('.') => self.toggle_hidden(),
             KeyCode::End | KeyCode::Char('G') => self.move_to(usize::MAX),
@@ -594,7 +627,9 @@ impl App {
         match mouse.kind {
             MouseEventKind::ScrollDown => self.scroll(WHEEL_LINES),
             MouseEventKind::ScrollUp => self.scroll(-WHEEL_LINES),
-            MouseEventKind::Down(MouseButton::Left) => self.click(mouse.row),
+            MouseEventKind::Down(MouseButton::Left) => self.press(mouse.row),
+            MouseEventKind::Drag(MouseButton::Left) => self.drag_to(mouse.row),
+            MouseEventKind::Up(MouseButton::Left) => self.release(),
             _ => Action::Ignored,
         }
     }
@@ -609,7 +644,8 @@ impl App {
         Action::Redraw
     }
 
-    fn click(&mut self, screen_row: u16) -> Action {
+    fn press(&mut self, screen_row: u16) -> Action {
+        self.drag = None;
         if self.help.take().is_some() {
             return Action::Redraw;
         }
@@ -625,11 +661,68 @@ impl App {
         };
         self.notice = None;
         self.active_view().cursor = index;
-        if self.searching {
-            self.open_hit(false, false)
-        } else {
-            self.activate(false, false)
+        let path = match self.selected() {
+            Some(row) if !self.searching => row.path.clone(),
+            _ => PathBuf::new(),
+        };
+        self.drag = Some(Drag { path, target: None });
+        Action::Redraw
+    }
+
+    fn drag_to(&mut self, screen_row: u16) -> Action {
+        if self.searching || self.drag.is_none() {
+            return Action::Ignored;
         }
+        let line = screen_row.saturating_sub(self.body_top) as usize;
+        let (len, height) = (self.len(), self.height);
+        if screen_row <= self.body_top {
+            self.view.scroll(-1, len, height);
+        } else if line + 1 >= height {
+            self.view.scroll(1, len, height);
+        }
+        let row = self.view.index_at(line, len, height).and_then(|index| self.tree.rows().get(index));
+        let root = self.tree.root();
+        let dir = match row {
+            Some(row) if row.is_dir => row.path.clone(),
+            Some(row) => row.path.parent().unwrap_or(root).to_path_buf(),
+            None => root.to_path_buf(),
+        };
+        let over = row.map(|row| row.path.clone());
+        let Some(drag) = self.drag.as_mut() else {
+            return Action::Ignored;
+        };
+        if drag.target.is_none() && over.as_ref() == Some(&drag.path) {
+            return Action::Ignored;
+        }
+        drag.target = Some(dir);
+        Action::Redraw
+    }
+
+    fn release(&mut self) -> Action {
+        let Some(drag) = self.drag.take() else {
+            return Action::Ignored;
+        };
+        let Some(dir) = drag.target else {
+            return if self.searching {
+                self.open_hit(false, false)
+            } else {
+                self.activate(false, false)
+            };
+        };
+        let mut paths = if self.marked.contains(&drag.path) {
+            self.targets()
+        } else {
+            vec![drag.path]
+        };
+        if paths.iter().any(|path| dir.starts_with(path)) {
+            self.notice = Some(" 自分自身の中には移動できません".to_string());
+            return Action::Redraw;
+        }
+        paths.retain(|path| path.parent() != Some(dir.as_path()));
+        if !paths.is_empty() {
+            self.prompt = Some(Prompt::Move { paths, dir });
+        }
+        Action::Redraw
     }
 }
 
@@ -657,6 +750,11 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         })
+    }
+
+    fn click(app: &mut App, row: u16) -> Action {
+        mouse(app, MouseEventKind::Down(MouseButton::Left), row);
+        mouse(app, MouseEventKind::Up(MouseButton::Left), row)
     }
 
     fn selected_name(app: &App) -> &str {
@@ -736,14 +834,15 @@ mod tests {
         let mut app = app("click");
         let left = MouseEventKind::Down(MouseButton::Left);
         assert_eq!(mouse(&mut app, left, 0), Action::Ignored);
+        assert_eq!(click(&mut app, 0), Action::Ignored);
         mouse(&mut app, MouseEventKind::ScrollDown, 2);
-        assert_eq!(mouse(&mut app, left, 3), Action::Redraw);
+        assert_eq!(click(&mut app, 3), Action::Redraw);
         assert_eq!(selected_name(&app), "src");
         assert_eq!(app.tree.rows().len(), 6);
-        assert_eq!(mouse(&mut app, left, 9), Action::Ignored);
+        assert_eq!(click(&mut app, 9), Action::Ignored);
         mouse(&mut app, MouseEventKind::ScrollDown, 2);
         let path = app.tree.root().join("src/main.rs");
-        assert_eq!(mouse(&mut app, left, 3), tap(path, None));
+        assert_eq!(click(&mut app, 3), tap(path, None));
         assert_eq!(selected_name(&app), "main.rs");
 
         press(&mut app, KeyCode::Char('S'));
@@ -753,7 +852,7 @@ mod tests {
             text: String::new(),
         }];
         let path = app.tree.root().join("b.txt");
-        assert_eq!(mouse(&mut app, left, 1), tap(path, Some(4)));
+        assert_eq!(click(&mut app, 1), tap(path, Some(4)));
         assert!(!app.searching);
     }
 
@@ -843,6 +942,8 @@ mod tests {
         assert_eq!((app.view.cursor, app.pending), (1, None));
         press(&mut app, KeyCode::Char('g'));
         assert_eq!(press(&mut app, KeyCode::Char('D')), Action::Diff);
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(press(&mut app, KeyCode::Char('r')), Action::Reload);
         assert!(app.prompt.is_none());
 
         app.search.set_changes(
@@ -963,11 +1064,71 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(app.marked.is_empty());
 
+        assert_eq!(press(&mut app, KeyCode::Char('m')), Action::Redraw);
+        assert!(app.notice.is_some());
+        std::fs::write(root.join("src/Notes.MD"), "").unwrap();
+        app.refresh();
+        let path = root.join("src/Notes.MD");
+        app.reveal(&path);
+        assert_eq!(press(&mut app, KeyCode::Char('m')), Action::Preview(path));
+
         press(&mut app, KeyCode::Char('?'));
         press(&mut app, KeyCode::Down);
         assert_eq!(app.help, Some(1));
         assert_eq!(press(&mut app, KeyCode::Char('q')), Action::Redraw);
         assert!(app.help.is_none());
+    }
+
+    #[test]
+    fn dragging_onto_a_directory_moves_after_confirmation() {
+        let mut app = app("drag");
+        app.height = 10;
+        let root = app.tree.root().to_path_buf();
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
+        let up = MouseEventKind::Up(MouseButton::Left);
+
+        mouse(&mut app, down, 1);
+        assert_eq!(mouse(&mut app, drag, 1), Action::Ignored);
+        assert_eq!(mouse(&mut app, drag, 2), Action::Redraw);
+        assert_eq!(app.drag.as_ref().unwrap().target, Some(root.clone()));
+        assert_eq!(mouse(&mut app, up, 2), Action::Redraw);
+        assert!(app.prompt.is_none());
+
+        mouse(&mut app, down, 1);
+        mouse(&mut app, drag, 4);
+        assert_eq!(app.drag.as_ref().unwrap().target, Some(root.join("src")));
+        assert_eq!(mouse(&mut app, up, 4), Action::Redraw);
+        assert!(matches!(app.prompt, Some(Prompt::Move { .. })));
+        assert_eq!(press(&mut app, KeyCode::Char('n')), Action::Redraw);
+        assert!(root.join("A.txt").is_file());
+
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char(' '));
+        mouse(&mut app, down, 1);
+        mouse(&mut app, drag, 3);
+        mouse(&mut app, up, 3);
+        assert_eq!(press(&mut app, KeyCode::Char('y')), Action::Refresh);
+        assert!(root.join("Docs/A.txt").is_file());
+        assert!(root.join("Docs/b.txt").is_file());
+        assert!(!root.join("b.txt").exists());
+        assert!(app.marked.is_empty());
+        assert_eq!(selected_name(&app), "b.txt");
+
+        mouse(&mut app, down, 1);
+        assert_eq!(selected_name(&app), "Docs");
+        mouse(&mut app, drag, 2);
+        mouse(&mut app, up, 2);
+        assert!(app.prompt.is_none());
+        assert!(app.notice.is_some());
+
+        mouse(&mut app, down, 2);
+        assert_eq!(selected_name(&app), "A.txt");
+        mouse(&mut app, drag, 9);
+        mouse(&mut app, up, 9);
+        assert_eq!(press(&mut app, KeyCode::Char('y')), Action::Refresh);
+        assert!(root.join("A.txt").is_file());
     }
 
     #[test]
