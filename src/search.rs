@@ -86,7 +86,12 @@ impl Search {
     pub fn set_changes(&mut self, changes: Vec<String>) {
         self.changes = changes;
         if self.mode == Mode::Changes {
+            let selected = self.selected().map(|hit| hit.relative.clone());
             self.filter();
+            let index = self.hits.iter().position(|hit| Some(&hit.relative) == selected.as_ref());
+            if let Some(index) = index {
+                self.view.cursor = index;
+            }
         }
     }
 

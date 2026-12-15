@@ -258,7 +258,7 @@ impl App {
             self.notice = Some(" 削除されたファイルです".to_string());
             return Action::Redraw;
         }
-        self.searching = false;
+        self.searching = self.search.mode != Mode::Name && !path.is_dir();
         self.reveal(&path);
         if path.is_dir() {
             return Action::Redraw;
@@ -552,7 +552,7 @@ impl App {
         if self.searching {
             match key.code {
                 KeyCode::Esc => self.searching = false,
-                KeyCode::Enter => return self.open_hit(shift, true),
+                KeyCode::Enter => return self.open_hit(shift, shift),
                 KeyCode::Down => self.move_by(1),
                 KeyCode::Up => self.move_by(-1),
                 KeyCode::Char('n') if control => self.move_by(1),
@@ -591,7 +591,7 @@ impl App {
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('Q') => return Action::QuitAll,
             KeyCode::Char('R') => return Action::Refresh,
-            KeyCode::Enter => return self.activate(shift, true),
+            KeyCode::Enter => return self.activate(shift, shift),
             KeyCode::Char('o') => return self.activate(true, true),
             KeyCode::Char('a') => self.start_create(),
             KeyCode::Char('r') => self.start_rename(),
@@ -766,7 +766,7 @@ mod tests {
             path,
             line,
             below,
-            focus: true,
+            focus: below,
         })
     }
 
@@ -853,7 +853,7 @@ mod tests {
         }];
         let path = app.tree.root().join("b.txt");
         assert_eq!(click(&mut app, 1), tap(path, Some(4)));
-        assert!(!app.searching);
+        assert!(app.searching);
     }
 
     #[test]
@@ -973,6 +973,15 @@ mod tests {
             press(&mut app, KeyCode::Enter),
             open(root.join("src/main.rs"), None, false)
         );
+        assert!(app.searching);
+        app.search.clear();
+        app.search.view.cursor = 2;
+        let selected = app.search.selected().unwrap().relative.clone();
+        app.search.set_changes(vec!["added.txt".to_string(), selected.clone(), "z.txt".to_string()]);
+        assert_eq!(app.search.selected().unwrap().relative, selected);
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.searching);
+        assert_eq!(selected_name(&app), "main.rs");
     }
 
     #[test]
@@ -1176,6 +1185,8 @@ mod tests {
         press(&mut app, KeyCode::Down);
         let path = app.tree.root().join("src/deep/leaf.rs");
         assert_eq!(press(&mut app, KeyCode::Enter), open(path, Some(7), false));
+        assert!(app.searching);
+        press(&mut app, KeyCode::Esc);
         assert!(!app.searching);
         assert_eq!(selected_name(&app), "leaf.rs");
 

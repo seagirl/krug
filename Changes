@@ -1,0 +1,19 @@
+Revision history for krug
+
+0.1.2 2026-12-15
+
+    - keep the content search results and the changed files list open after opening a file
+    - keep the focus on krug when opening a file with Enter
+
+0.1.1 2026-12-14
+
+    - add Markdown preview with glow (m), reusing a single pane and fitting the pane width
+    - add drag and drop to move files and directories inside the tree, with confirmation
+    - add g r to reload all files opened in Helix from disk
+    - open files on mouse release instead of mouse press
+    - open Helix above the preview or diff pane when that pane already exists
+    - update install instructions for Homebrew
+
+0.1.0 2026-12-13
+
+    - original version
