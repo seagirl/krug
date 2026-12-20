@@ -1,5 +1,13 @@
 Revision history for krug
 
+0.1.3 2026-12-20
+
+    - add search history, shown by pressing Up at the first result of the file name and content search
+    - add Ctrl+e in the search history list to edit the history file in Helix
+    - add custom key bindings in ~/.config/krug/config.toml
+    - add , to open config.toml in Helix, creating it from a template when missing
+    - ignore keys pressed with Cmd or Alt unless they are bound in config.toml
+
 0.1.2 2026-12-15
 
     - keep the content search results and the changed files list open after opening a file

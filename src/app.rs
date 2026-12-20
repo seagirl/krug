@@ -8,6 +8,7 @@ use ratatui::crossterm::event::{
 
 use crate::git::GitStatus;
 use crate::input::Input;
+use crate::keymap::{Command, Keymap, Scope};
 use crate::list::ListView;
 use crate::ops;
 use crate::search::{Mode, Search, SearchEvent};
@@ -31,6 +32,7 @@ pub enum Action {
     Refresh,
     Diff,
     Reload,
+    Config,
     Preview(PathBuf),
     Copy(String),
     Quit,
@@ -78,6 +80,7 @@ pub struct App {
     pub visual: Option<(usize, BTreeSet<PathBuf>)>,
     pub help: Option<usize>,
     pub drag: Option<Drag>,
+    pub keymap: Keymap,
     search_events: Receiver<SearchEvent>,
 }
 
@@ -101,6 +104,7 @@ impl App {
             visual: None,
             help: None,
             drag: None,
+            keymap: Keymap::default(),
             search_events,
         }
     }
@@ -183,7 +187,10 @@ impl App {
 
     fn len(&self) -> usize {
         if self.searching {
-            self.search.hits.len()
+            match &self.search.recall {
+                Some(recall) => recall.entries.len(),
+                None => self.search.hits.len(),
+            }
         } else {
             self.tree.rows().len()
         }
@@ -191,7 +198,10 @@ impl App {
 
     fn active_view(&mut self) -> &mut ListView {
         if self.searching {
-            &mut self.search.view
+            match &mut self.search.recall {
+                Some(recall) => &mut recall.view,
+                None => &mut self.search.view,
+            }
         } else {
             &mut self.view
         }
@@ -258,6 +268,7 @@ impl App {
             self.notice = Some(" 削除されたファイルです".to_string());
             return Action::Redraw;
         }
+        self.search.remember();
         self.searching = self.search.mode != Mode::Name && !path.is_dir();
         self.reveal(&path);
         if path.is_dir() {
@@ -510,14 +521,101 @@ impl App {
         self.git = git;
     }
 
+    pub fn leave_focus(&mut self) {
+        if self.searching {
+            self.search.remember();
+        }
+    }
+
+    fn search_move(&mut self, delta: isize) {
+        self.search.remember();
+        self.move_by(delta);
+    }
+
+    fn search_up(&mut self) {
+        if self.search.recall.is_some() || self.search.view.cursor > 0 {
+            self.move_by(-1);
+        } else if !self.search.start_recall(self.height) && self.search.mode != Mode::Changes {
+            self.notice = Some(" 検索履歴はありません".to_string());
+        }
+    }
+
+    fn edit_history(&mut self) -> Action {
+        let Some((path, line)) = self.search.recall_location() else {
+            return Action::Ignored;
+        };
+        self.search.recall = None;
+        Action::Open(Target {
+            path,
+            line,
+            below: false,
+            focus: true,
+        })
+    }
+
+    fn handle_recall_key(&mut self, code: KeyCode, control: bool) -> bool {
+        let Some(recall) = &self.search.recall else {
+            return false;
+        };
+        let last = recall.view.cursor + 1 >= recall.entries.len();
+        match code {
+            KeyCode::Enter => self.search.accept_recall(),
+            KeyCode::Esc => self.search.recall = None,
+            KeyCode::Down if last => self.search.recall = None,
+            KeyCode::Char('n') if control && last => self.search.recall = None,
+            KeyCode::Backspace | KeyCode::Char(_) if !control => {
+                self.search.recall = None;
+                return false;
+            }
+            KeyCode::Char('u') if control => {
+                self.search.recall = None;
+                return false;
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn start_search(&mut self, mode: Mode) {
         self.search.open(mode);
         self.searching = true;
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
-        let action = self.dispatch_key(key);
+        let action = match self.bound_command(&key) {
+            Some(command) => self.run_command(command),
+            None => self.dispatch_key(key),
+        };
         self.apply_visual();
+        action
+    }
+
+    fn bound_command(&self, key: &KeyEvent) -> Option<&'static Command> {
+        if self.prompt.is_some() || self.help.is_some() {
+            return None;
+        }
+        let typed = matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace)
+            && !key.modifiers.intersects(
+                KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+            );
+        if typed && (self.searching || self.pending.is_some()) {
+            return None;
+        }
+        self.keymap
+            .find(key)
+            .filter(|command| !self.searching || command.scope != Scope::Tree)
+    }
+
+    fn run_command(&mut self, command: &Command) -> Action {
+        self.pending = None;
+        if command.scope == Scope::Search {
+            self.leave_focus();
+            self.searching = false;
+        }
+        let mut action = Action::Ignored;
+        for (code, modifiers) in command.keys {
+            action = self.dispatch_key(KeyEvent::new(*code, *modifiers));
+        }
         action
     }
 
@@ -537,7 +635,19 @@ impl App {
     fn dispatch_key(&mut self, key: KeyEvent) -> Action {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('c') {
+            self.leave_focus();
             return Action::Quit;
+        }
+        let confirming = matches!(
+            self.prompt,
+            Some(Prompt::Trash { .. } | Prompt::Delete { .. } | Prompt::Move { .. })
+        );
+        if matches!(key.code, KeyCode::Char(_))
+            && key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
+            && self.help.is_none()
+            && !confirming
+        {
+            return Action::Ignored;
         }
         self.notice = None;
         if self.help.is_some() {
@@ -550,15 +660,24 @@ impl App {
             return self.handle_prompt_key(key.code, control);
         }
         if self.searching {
+            if control && key.code == KeyCode::Char('e') {
+                return self.edit_history();
+            }
+            if self.handle_recall_key(key.code, control) {
+                return Action::Redraw;
+            }
             match key.code {
-                KeyCode::Esc => self.searching = false,
+                KeyCode::Esc => {
+                    self.search.remember();
+                    self.searching = false;
+                }
                 KeyCode::Enter => return self.open_hit(shift, shift),
-                KeyCode::Down => self.move_by(1),
-                KeyCode::Up => self.move_by(-1),
-                KeyCode::Char('n') if control => self.move_by(1),
-                KeyCode::Char('p') if control => self.move_by(-1),
-                KeyCode::PageDown => self.move_by(page),
-                KeyCode::PageUp => self.move_by(-page),
+                KeyCode::Down => self.search_move(1),
+                KeyCode::Up => self.search_up(),
+                KeyCode::Char('n') if control => self.search_move(1),
+                KeyCode::Char('p') if control => self.search_up(),
+                KeyCode::PageDown => self.search_move(page),
+                KeyCode::PageUp => self.search_move(-page),
                 KeyCode::Backspace => self.search.pop(),
                 KeyCode::Char('u') if control => self.search.clear(),
                 KeyCode::Char(c) if !control => self.search.push(c),
@@ -612,6 +731,7 @@ impl App {
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Char('v') => self.toggle_visual(),
             KeyCode::Char('?') => self.help = Some(0),
+            KeyCode::Char(',') => return Action::Config,
             KeyCode::Char('m') => return self.preview(),
             KeyCode::Char('p') => return self.paste(),
             KeyCode::Char('.') => self.toggle_hidden(),
@@ -639,6 +759,7 @@ impl App {
             self.help = Some(offset.saturating_add_signed(delta));
             return Action::Redraw;
         }
+        self.leave_focus();
         let (len, height) = (self.len(), self.height);
         self.active_view().scroll(delta, len, height);
         Action::Redraw
@@ -703,7 +824,10 @@ impl App {
             return Action::Ignored;
         };
         let Some(dir) = drag.target else {
-            return if self.searching {
+            return if self.searching && self.search.recall.is_some() {
+                self.search.accept_recall();
+                Action::Redraw
+            } else if self.searching {
                 self.open_hit(false, false)
             } else {
                 self.activate(false, false)
@@ -729,6 +853,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::History;
     use crate::search::Hit;
     use crate::tree::tests::fixture;
 
@@ -1201,5 +1326,142 @@ mod tests {
         press(&mut app, KeyCode::Char('q'));
         assert!(app.searching);
         assert_eq!(app.search.query, "q");
+    }
+
+    #[test]
+    fn recalls_search_history_above_the_first_hit() {
+        let mut app = app("recall");
+        let state = app.tree.root().join("state");
+        app.search.history = History::new(Some(state));
+        press(&mut app, KeyCode::Char('S'));
+        press(&mut app, KeyCode::Up);
+        assert!(app.search.recall.is_none());
+        assert!(app.notice.is_some());
+
+        for query in ["one", "two", "three"] {
+            press(&mut app, KeyCode::Char('S'));
+            app.search.clear();
+            for c in query.chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            app.search.hits = vec![Hit {
+                relative: "b.txt".to_string(),
+                line: Some(1),
+                text: String::new(),
+            }];
+            app.search.busy = false;
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.searching);
+        }
+
+        press(&mut app, KeyCode::Char('S'));
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.search.recall.as_ref().unwrap().entries, ["one", "two"]);
+        let edit = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL);
+        let edited = Action::Open(Target {
+            path: app.tree.root().join("state/content-history"),
+            line: Some(2),
+            below: false,
+            focus: true,
+        });
+        assert_eq!(app.handle_key(edit), edited);
+        assert!(app.searching);
+        assert_eq!(app.handle_key(edit), Action::Ignored);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Down);
+        assert!(app.search.recall.is_none());
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.searching);
+        assert_eq!(app.search.query, "one");
+        assert!(app.search.busy);
+
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.searching);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.search.recall.is_none());
+        assert_eq!(app.search.query, "onex");
+        press(&mut app, KeyCode::Up);
+        click(&mut app, 1);
+        assert_eq!(app.search.query, "one");
+    }
+
+    #[test]
+    fn remembers_the_query_when_attention_leaves_the_input() {
+        let mut app = app("remember");
+        app.search.history = History::new(Some(app.tree.root().join("state")));
+        press(&mut app, KeyCode::Char('S'));
+        let leave: [fn(&mut App); 4] = [
+            |app| {
+                press(app, KeyCode::Down);
+            },
+            |app| app.leave_focus(),
+            |app| {
+                mouse(app, MouseEventKind::ScrollDown, 1);
+            },
+            |app| {
+                app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+            },
+        ];
+        for (index, leave) in leave.into_iter().enumerate() {
+            app.search.clear();
+            press(&mut app, KeyCode::Char('q'));
+            press(&mut app, KeyCode::Char(char::from(b'0' + index as u8)));
+            assert_eq!(app.search.history.load(Mode::Content).len(), index);
+            app.search.hits = vec![Hit {
+                relative: "b.txt".to_string(),
+                line: Some(1),
+                text: String::new(),
+            }];
+            app.search.busy = false;
+            leave(&mut app);
+            assert_eq!(app.search.history.load(Mode::Content).len(), index + 1);
+        }
+        assert_eq!(app.search.history.load(Mode::Content), ["q0", "q1", "q2", "q3"]);
+    }
+
+    #[test]
+    fn configured_keys_run_commands_in_the_tree_and_the_search() {
+        let mut app = app("keymap");
+        app.keymap = Keymap::parse(
+            "[keys]\nCmd-f = \"search\"\nCmd-S-f = \"search_content\"\nCmd-g = \"changes\"\nCmd-j = \"down\"\nCmd-d = \"trash\"\nn = \"down\"\n",
+        )
+        .unwrap();
+        let command = |app: &mut App, c: char, shift: KeyModifiers| {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SUPER | shift))
+        };
+        let none = KeyModifiers::NONE;
+        command(&mut app, 'j', none);
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.view.cursor, 2);
+        assert_eq!(command(&mut app, 'q', none), Action::Ignored);
+        assert_eq!(press(&mut app, KeyCode::Char(',')), Action::Config);
+
+        command(&mut app, 'f', none);
+        assert!(app.searching);
+        assert_eq!(app.search.mode, Mode::Name);
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(command(&mut app, 'x', none), Action::Ignored);
+        assert_eq!(command(&mut app, 'd', none), Action::Ignored);
+        assert!(app.prompt.is_none());
+        assert_eq!(app.search.query, "n");
+        command(&mut app, 'f', KeyModifiers::SHIFT);
+        assert!(app.searching);
+        assert_eq!(app.search.mode, Mode::Content);
+        command(&mut app, 'g', none);
+        assert_eq!(app.search.mode, Mode::Changes);
+        assert!(app.pending.is_none());
+        press(&mut app, KeyCode::Esc);
+
+        command(&mut app, 'd', none);
+        assert!(matches!(app.prompt, Some(Prompt::Trash { .. })));
+        press(&mut app, KeyCode::Char('n'));
+        assert!(app.prompt.is_none());
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(command(&mut app, 'j', none), Action::Ignored);
+        assert!(matches!(&app.prompt, Some(Prompt::Create { input, .. }) if input.text().is_empty()));
     }
 }

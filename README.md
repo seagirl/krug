@@ -104,6 +104,19 @@ Rex のペインの中で起動すると、ファイルを開く操作が Rex �
 
 検索中は文字を打つと絞り込み、`Enter` で開き、`Esc` でツリーに戻ります。内容検索と変更ファイル一覧は、ファイルを開いても一覧のまま残ります。
 
+#### 検索履歴
+
+ファイル名検索と内容検索では、結果の先頭で `↑` を押すと検索履歴が出ます。`↑` `↓` で選んで `Enter` で検索し、`Esc` で元の検索に戻ります。
+
+打っている途中の文字は残さず、結果へ移動したとき、ファイルを開いたとき、検索を抜けたとき、フォーカスが外れたときなどに、結果のあった検索語を記録します。
+
+履歴は `~/.local/state/krug`（`XDG_STATE_HOME` があればその下の `krug`）に、1 行 1 件のテキストで保存します。それぞれ新しいものから 100 件までで、どのフォルダで起動しても共通です。履歴の一覧で `Ctrl+e` を押すと、そのファイルを Helix で開いて編集できます。全部消したいときはファイルを削除してください。
+
+| ファイル | 内容 |
+|---|---|
+| `name-history` | ファイル名検索（`s` / `/`）の履歴 |
+| `content-history` | 内容検索（`S`）の履歴 |
+
 ### 選択
 
 | キー | 動作 |
@@ -140,9 +153,48 @@ Rex のペインの中で起動すると、ファイルを開く操作が Rex �
 |---|---|
 | `.` | 隠しファイルの表示切り替え |
 | `R` | 再読み込み |
+| `,` | 設定ファイルを Helix で開く（なければ作る） |
 | `?` | 操作の説明 |
 | `q` | 終了 |
 | `Q` | Helix も閉じて終了 |
+
+## キーバインドの追加
+
+`~/.config/krug/config.toml`（`XDG_CONFIG_HOME` があればその下の `krug/config.toml`）に書くと、キーを足せます。krug で `,` を押すと、このファイルを Helix で開きます（なければ例を入れて作ります）。元のキーもそのまま使えます。変更は krug を起動し直すと反映されます。
+
+`Cmd` と組み合わせたキーは、日本語 IME がかなのままでも使えます。ただし、ターミナルや macOS が先に使うキーは krug まで届きません。
+
+        [keys]
+        Cmd-S-f = "search_content"
+        Cmd-j = "down"
+        Cmd-k = "up"
+
+キーの書き方は Helix と同じです。
+
+- 修飾キーは `Cmd-`、`C-`（Ctrl）、`A-`（Alt）、`S-`（Shift）
+- 特殊キーは `ret`、`space`、`tab`、`esc`、`backspace`、`del`、`left`、`right`、`up`、`down`、`home`、`end`、`pageup`、`pagedown`、`F1` など
+- 記号を含むキーは `"Cmd-."` のように引用符で囲む
+
+| 操作名 | 元のキー |
+|---|---|
+| `down` / `up` | `j` / `k` |
+| `page_down` / `page_up` | `PageDown` / `PageUp` |
+| `collapse` / `expand` | `h` / `l` |
+| `top` / `bottom` | `g g` / `G` |
+| `open` / `open_below` | `Enter` / `Shift+Enter` |
+| `preview` | `m` |
+| `search` / `search_content` | `s` / `S` |
+| `changes` / `diff` / `reload_helix` | `g c` / `g D` / `g r` |
+| `select` / `select_range` | `Space` / `v` |
+| `create` / `rename` | `a` / `r` |
+| `trash` / `delete` | `d` / `D` |
+| `copy` / `cut` / `paste` / `cancel_copy` | `y` / `x` / `p` / `Y` |
+| `copy_path` / `copy_dir_path` / `copy_file_name` / `copy_stem` | `c c` / `c d` / `c f` / `c n` |
+| `toggle_hidden` / `refresh` | `.` / `R` |
+| `config` / `help` | `,` / `?` |
+| `quit` / `quit_all` | `q` / `Q` |
+
+検索中に使えるのは、移動（`down` `up` `page_down` `page_up`）、`open` `open_below`、`search` `search_content` `changes` です。
 
 ## 表示
 

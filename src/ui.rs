@@ -30,6 +30,8 @@ const HELP: &[(&str, &str)] = &[
     ("", "検索"),
     ("s / /", "ファイル名で検索"),
     ("S", "ファイルの内容を検索"),
+    ("↑", "検索中、結果の先頭で押すと検索履歴"),
+    ("C-e", "検索履歴の一覧で、履歴を Helix で編集"),
     ("g c", "git の変更ファイル一覧"),
     ("g D", "leaf で差分を見る"),
     ("g r", "Helix で開いているファイルを読み直す"),
@@ -52,6 +54,7 @@ const HELP: &[(&str, &str)] = &[
     ("", "その他"),
     (".", "隠しファイルの表示切り替え"),
     ("R", "再読み込み"),
+    (",", "設定ファイルを Helix で開く"),
     ("?", "この説明"),
     ("q", "終了"),
     ("Q", "Helix も閉じて終了"),
@@ -68,12 +71,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.body_top = body.y;
 
     if let Some(offset) = app.help {
-        let offset = offset.min(HELP.len().saturating_sub(app.height));
+        let mut help = HELP.to_vec();
+        let bindings = &app.keymap.bindings;
+        if !bindings.is_empty() {
+            help.push(("", "config.toml で足したキー"));
+            help.extend(bindings.iter().map(|binding| (binding.label.as_str(), binding.command.name)));
+        }
+        let offset = offset.min(help.len().saturating_sub(app.height));
         app.help = Some(offset);
         let bold = Style::new().add_modifier(Modifier::BOLD);
         let dim = Style::new().fg(Color::DarkGray);
         frame.render_widget(Paragraph::new(Line::styled(" 操作の説明", bold)), header);
-        for (area, (keys, text)) in lines(body).zip(HELP.iter().skip(offset)) {
+        for (area, (keys, text)) in lines(body).zip(help.iter().skip(offset)) {
             let line = if keys.is_empty() {
                 Line::styled(format!(" {text}"), bold.fg(Color::Blue))
             } else {
@@ -94,6 +103,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.searching {
         app.search.view.clamp(app.search.hits.len(), app.height);
         frame.render_widget(Paragraph::new(search_header(app)), header);
+        if let Some(recall) = &mut app.search.recall {
+            recall.view.clamp(recall.entries.len(), app.height);
+            let visible = recall.entries.iter().enumerate().skip(recall.view.offset);
+            for (area, (index, entry)) in lines(body).zip(visible) {
+                let style = row_style(index == recall.view.cursor);
+                frame.render_widget(Paragraph::new(format!(" {entry}")).style(style), area);
+            }
+            let dim = Style::new().fg(Color::DarkGray);
+            let keys = " 検索履歴  Enter: 検索  C-e: 編集  ↑↓: 選択  Esc: 戻る";
+            frame.render_widget(Paragraph::new(Line::styled(keys, dim)), footer);
+            return;
+        }
         let view = &app.search.view;
         let visible = app.search.hits.iter().enumerate().skip(view.offset);
         for (area, (index, hit)) in lines(body).zip(visible) {
@@ -423,7 +444,7 @@ fn search_footer(app: &App) -> Line<'_> {
             Span::raw(text.as_str()),
         ]),
         _ => Line::styled(
-            " Enter: 開く  S-Enter: 下に開く  ↑↓: 選択  Esc: 戻る",
+            " Enter: 開く  S-Enter: 下に開く  ↑↓: 選択（先頭で ↑: 履歴）  Esc: 戻る",
             Style::new().fg(Color::DarkGray),
         ),
     }

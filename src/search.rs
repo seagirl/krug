@@ -3,6 +3,7 @@ use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use crate::history::History;
 use crate::list::ListView;
 
 const DEBOUNCE: Duration = Duration::from_millis(200);
@@ -29,6 +30,11 @@ pub enum SearchEvent {
     Content(u64, Result<Vec<Hit>, String>),
 }
 
+pub struct Recall {
+    pub entries: Vec<String>,
+    pub view: ListView,
+}
+
 pub struct Search {
     root: PathBuf,
     tx: Sender<SearchEvent>,
@@ -38,6 +44,9 @@ pub struct Search {
     pub view: ListView,
     pub busy: bool,
     pub error: Option<String>,
+    pub history: History,
+    pub recall: Option<Recall>,
+    remembered: Option<(Mode, String)>,
     files: Vec<String>,
     changes: Vec<String>,
     generation: u64,
@@ -55,6 +64,9 @@ impl Search {
             view: ListView::default(),
             busy: false,
             error: None,
+            history: History::default(),
+            recall: None,
+            remembered: None,
             files: Vec::new(),
             changes: Vec::new(),
             generation: 0,
@@ -73,6 +85,7 @@ impl Search {
             self.generation += 1;
         }
         self.error = None;
+        self.recall = None;
         if mode == Mode::Name {
             let root = self.root.clone();
             let tx = self.tx.clone();
@@ -107,8 +120,52 @@ impl Search {
     }
 
     pub fn clear(&mut self) {
+        self.remember();
         if !self.query.is_empty() {
             self.query.clear();
+            self.changed();
+        }
+    }
+
+    pub fn remember(&mut self) {
+        let current = Some((self.mode, self.query.clone()));
+        if self.busy || self.hits.is_empty() || self.remembered == current {
+            return;
+        }
+        self.remembered = current;
+        if let Err(error) = self.history.add(self.mode, &self.query) {
+            self.error = Some(format!("検索履歴を保存できません: {error}"));
+        }
+    }
+
+    pub fn start_recall(&mut self, height: usize) -> bool {
+        self.remember();
+        let mut entries = self.history.load(self.mode);
+        entries.retain(|entry| *entry != self.query);
+        if entries.is_empty() {
+            return false;
+        }
+        let mut view = ListView::default();
+        view.move_to(entries.len() - 1, entries.len(), height);
+        self.recall = Some(Recall { entries, view });
+        true
+    }
+
+    pub fn recall_location(&self) -> Option<(PathBuf, Option<usize>)> {
+        let recall = self.recall.as_ref()?;
+        let entry = recall.entries.get(recall.view.cursor)?;
+        let file = self.history.file(self.mode)?;
+        let text = std::fs::read_to_string(&file).ok()?;
+        let line = text.lines().position(|line| line == entry).map(|index| index + 1);
+        Some((file, line))
+    }
+
+    pub fn accept_recall(&mut self) {
+        let Some(mut recall) = self.recall.take() else {
+            return;
+        };
+        if recall.view.cursor < recall.entries.len() {
+            self.query = recall.entries.swap_remove(recall.view.cursor);
             self.changed();
         }
     }

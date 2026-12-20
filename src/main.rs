@@ -1,8 +1,10 @@
 mod app;
 mod clipboard;
 mod git;
+mod history;
 mod icons;
 mod input;
+mod keymap;
 mod list;
 mod ops;
 mod preview;
@@ -28,8 +30,10 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::DefaultTerminal;
 
-use crate::app::{Action, App};
+use crate::app::{Action, App, Target};
 use crate::git::GitStatus;
+use crate::history::History;
+use crate::keymap::Keymap;
 use crate::rex::Rex;
 use crate::tree::Tree;
 
@@ -106,6 +110,11 @@ fn main() -> Result<()> {
     let cwd = toplevel.clone().unwrap_or_else(|| root.clone());
     let mut rex = Rex::detect(cwd.clone());
     let mut app = App::new(Tree::new(root));
+    app.search.history = History::new(History::default_dir());
+    match Keymap::load() {
+        Ok(keymap) => app.keymap = keymap,
+        Err(error) => app.notice = Some(format!(" config.toml を読み込めません: {error}")),
+    }
 
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -152,6 +161,10 @@ fn run(
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
                 Event::Mouse(mouse) => app.handle_mouse(mouse),
                 Event::FocusGained => Action::Refresh,
+                Event::FocusLost => {
+                    app.leave_focus();
+                    Action::Ignored
+                }
                 Event::Resize(_, _) => Action::Redraw,
                 _ => Action::Ignored,
             }
@@ -161,9 +174,25 @@ fn run(
             Action::Ignored
         };
 
+        let action = match action {
+            Action::Config => match keymap::prepare_config() {
+                Ok(path) => Action::Open(Target {
+                    path,
+                    line: None,
+                    below: false,
+                    focus: true,
+                }),
+                Err(error) => {
+                    app.notice = Some(format!(" 設定ファイルを開けません: {error}"));
+                    Action::Redraw
+                }
+            },
+            action => action,
+        };
+
         let mut refresh = false;
         match action {
-            Action::Ignored => {}
+            Action::Ignored | Action::Config => {}
             Action::Redraw => dirty = true,
             Action::Quit => return Ok(()),
             Action::QuitAll => {
