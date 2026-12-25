@@ -398,11 +398,8 @@ impl App {
         let Some(row) = self.selected() else {
             return Action::Ignored;
         };
-        let extension = row.path.extension().and_then(|extension| extension.to_str());
-        let markdown = extension
-            .is_some_and(|extension| ["md", "markdown", "mdx"].contains(&extension.to_lowercase().as_str()));
-        if row.is_dir || !markdown {
-            self.notice = Some(" Markdown のファイルではありません".to_string());
+        if row.is_dir || !crate::preview::supports(&row.path) {
+            self.notice = Some(" Markdown か OpenAPI のファイルではありません".to_string());
             return Action::Redraw;
         }
         Action::Preview(row.path.clone())

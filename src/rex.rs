@@ -56,11 +56,12 @@ impl Rex {
         self.split_main(location, focus)
     }
 
-    pub fn preview_state(&self, path: &Path) -> Result<Option<PathBuf>> {
-        let state = std::env::temp_dir().join(format!("{}-preview", self.main));
+    pub fn preview_state(&self, name: &str, path: &Path) -> Result<Option<PathBuf>> {
+        let label = format!("{}-{name}", self.main);
+        let state = std::env::temp_dir().join(&label);
         let queue = preview::queue_path(&state);
         preview::request(&queue, path)?;
-        if send(&format!("{}-preview", self.main), "q")? {
+        if send(&label, "q")? {
             return Ok(None);
         }
         let _ = std::fs::remove_file(&queue);
@@ -101,7 +102,7 @@ impl Rex {
 
     fn split_main(&self, location: &OsStr, focus: bool) -> Result<()> {
         let command = [OsStr::new(EDITOR), location];
-        for name in ["preview", "diff"] {
+        for name in ["preview", "openapi", "diff"] {
             let anchor = format!("{}-{name}", self.main);
             if self.split(&anchor, "above", &self.main, &command, focus)?.is_ok() {
                 return Ok(());

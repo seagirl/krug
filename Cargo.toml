@@ -1,6 +1,6 @@
 [package]
 name = "krug"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 description = "Rex のペインと連携するツリー型ファイラ"
 license = "GPL-1.0-or-later OR Artistic-1.0-Perl"

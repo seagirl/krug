@@ -38,6 +38,7 @@ pub fn toplevel(dir: &Path) -> Option<PathBuf> {
 impl GitStatus {
     pub fn load(toplevel: &Path) -> Option<Self> {
         let output = Command::new("git")
+            .arg("--no-optional-locks")
             .arg("-C")
             .arg(toplevel)
             .args(["status", "--porcelain=v1", "-z", "--ignored"])

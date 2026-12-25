@@ -29,7 +29,8 @@ Rex の外で起動した場合は、その場で Helix を開き、終了する
 - [ripgrep](https://github.com/BurntSushi/ripgrep)（`rg`、検索。同上）
 - git（変更状態の表示）
 - leaf（`g D` の差分表示、任意）
-- [glow](https://github.com/charmbracelet/glow)（`m` の Markdown プレビュー、任意）
+- [mdroll](https://github.com/tokuhirom/mdroll) か [glow](https://github.com/charmbracelet/glow)（`m` の Markdown プレビュー、任意。両方あれば mdroll を使う。mdroll は `PATH` か krug の実行ファイルと同じ場所から探す）
+- [openapi-tui](https://github.com/zaghaghi/openapi-tui)（`m` の OpenAPI プレビュー、任意）
 - `trash` コマンド（任意。なければ `~/.Trash` へ直接移動します）
 
 ## インストール
@@ -88,7 +89,7 @@ Rex のペインの中で起動すると、ファイルを開く操作が Rex �
 |---|---|
 | `Enter` | ファイルを開く（フォーカスはツリーに残す） / フォルダを開閉 |
 | `Shift+Enter` / `o` | 下のペインに開き、フォーカスを移す |
-| `m` | Markdown を glow でプレビュー（Helix の下のペインに開く） |
+| `m` | Markdown をプレビュー（Helix の下のペインに開く。mdroll があれば mdroll、なければ glow）。OpenAPI 3 の定義（`openapi:` で始まる YAML / JSON）は openapi-tui で開く |
 | クリック | 開く（フォーカスはツリーに残す） |
 | ドラッグ | フォルダへ移動（離すと確認が出ます。選択中のものはまとめて移動） |
 

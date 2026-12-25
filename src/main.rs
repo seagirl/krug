@@ -13,7 +13,7 @@ mod search;
 mod tree;
 mod ui;
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::stdout;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -244,8 +244,9 @@ fn run(
             }
             Action::Preview(path) => {
                 dirty = true;
+                let name = preview::pane(&path);
                 let state = match rex {
-                    Some(rex) => match rex.preview_state(&path) {
+                    Some(rex) => match rex.preview_state(name, &path) {
                         Ok(Some(state)) => Some(state),
                         Ok(None) => continue,
                         Err(error) => {
@@ -257,13 +258,11 @@ fn run(
                 };
                 let exe = std::env::current_exe().context("krug の場所を取得できません")?;
                 let command = match &state {
-                    Some(state) => [exe.as_os_str(), OsStr::new(preview::FLAG), state.as_os_str()],
-                    None => {
-                        let [program, flag] = preview::PROGRAM.map(OsStr::new);
-                        [program, flag, path.as_os_str()]
-                    }
+                    Some(state) => vec![exe.into_os_string(), preview::FLAG.into(), state.into()],
+                    None => preview::arguments(&path, false),
                 };
-                refresh |= run_tool(screen, rex.as_ref(), cwd, "preview", &command, app)?;
+                let command: Vec<&OsStr> = command.iter().map(OsString::as_os_str).collect();
+                refresh |= run_tool(screen, rex.as_ref(), cwd, name, &command, app)?;
             }
         }
         if app.tick() {
