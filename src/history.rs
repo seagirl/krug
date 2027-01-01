@@ -1,8 +1,10 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::search::Mode;
 
 const MAX_ENTRIES: usize = 100;
+const MAX_RECENT: usize = 300;
+const RECENT: &str = "recent-files";
 
 #[derive(Default)]
 pub struct History {
@@ -26,7 +28,7 @@ impl History {
         let name = match mode {
             Mode::Name => "name-history",
             Mode::Content => "content-history",
-            Mode::Changes => return None,
+            Mode::Changes | Mode::Recent => return None,
         };
         Some(self.dir.as_ref()?.join(name))
     }
@@ -51,6 +53,39 @@ impl History {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::write(file, entries[start..].join("\n") + "\n")
+    }
+
+    fn visited(&self) -> Vec<String> {
+        self.dir
+            .as_ref()
+            .and_then(|dir| std::fs::read_to_string(dir.join(RECENT)).ok())
+            .map(|text| text.lines().filter(|line| !line.is_empty()).map(String::from).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn recent(&self, root: &Path) -> Vec<String> {
+        self.visited()
+            .iter()
+            .rev()
+            .filter_map(|path| Path::new(path).strip_prefix(root).ok())
+            .filter(|relative| root.join(relative).is_file())
+            .map(|relative| relative.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    pub fn visit(&self, path: &Path) -> std::io::Result<()> {
+        let (Some(dir), Some(path)) = (&self.dir, path.to_str()) else {
+            return Ok(());
+        };
+        if path.contains('\n') {
+            return Ok(());
+        }
+        let mut entries = self.visited();
+        entries.retain(|entry| entry != path);
+        entries.push(path.to_string());
+        let start = entries.len().saturating_sub(MAX_RECENT);
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join(RECENT), entries[start..].join("\n") + "\n")
     }
 }
 
@@ -77,5 +112,19 @@ mod tests {
         let entries = history.load(Mode::Name);
         assert_eq!(entries.len(), MAX_ENTRIES);
         assert_eq!(entries[0], "0");
+    }
+
+    #[test]
+    fn lists_recent_files_under_the_root_newest_first() {
+        let root = fixture("recent");
+        let history = History::new(Some(root.join("state")));
+        assert!(history.recent(&root).is_empty());
+        for name in ["b.txt", "src/main.rs", "A.txt", "b.txt", "missing.txt"] {
+            history.visit(&root.join(name)).unwrap();
+        }
+        history.visit(Path::new("/elsewhere/x.txt")).unwrap();
+        assert_eq!(history.recent(&root), ["b.txt", "A.txt", "src/main.rs"]);
+        assert_eq!(history.recent(&root.join("src")), ["main.rs"]);
+        assert!(History::default().visit(&root.join("b.txt")).is_ok());
     }
 }

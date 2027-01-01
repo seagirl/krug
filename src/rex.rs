@@ -1,13 +1,18 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use anyhow::{bail, Context, Result};
 
+use crate::helix::{self, State};
 use crate::preview;
 
 pub const EDITOR: &str = "hx";
 pub const DIFF: [&str; 2] = ["leaf", "diff"];
+const EDITOR_NAMES: [&str; 2] = [EDITOR, "helix"];
+const EDITOR_LABELS: usize = 3;
 
 pub struct Rex {
     block: String,
@@ -15,6 +20,11 @@ pub struct Rex {
     main: String,
     stacked: Vec<String>,
     counter: usize,
+    watched: HashMap<PathBuf, Option<SystemTime>>,
+    changes: Option<HashMap<PathBuf, Option<SystemTime>>>,
+    pending: bool,
+    stale: HashSet<String>,
+    warned: bool,
 }
 
 impl Rex {
@@ -26,10 +36,71 @@ impl Rex {
             cwd,
             stacked: Vec::new(),
             counter: 0,
+            watched: HashMap::new(),
+            changes: None,
+            pending: false,
+            stale: HashSet::new(),
+            warned: false,
         })
     }
 
+    pub fn watch(&mut self, path: &Path) {
+        self.watched.insert(path.to_path_buf(), modified(path));
+    }
+
+    pub fn watch_changes<'a>(&mut self, paths: impl Iterator<Item = &'a Path>) {
+        let changes = paths.map(|path| (path.to_path_buf(), modified(path))).collect();
+        let previous = self.changes.replace(changes);
+        self.pending |= previous.is_some() && previous != self.changes;
+    }
+
+    pub fn sync(&mut self) -> bool {
+        if changed(&mut self.watched) | std::mem::take(&mut self.pending) {
+            self.stale = self.stacked.iter().chain([&self.main]).cloned().collect();
+            self.warned = false;
+        }
+        let mut blocked = false;
+        self.stale.retain(|label| match capture(label).as_deref().map(helix::state) {
+            Some(State::Idle) => {
+                reload(label);
+                false
+            }
+            Some(State::Modified) => {
+                blocked = true;
+                true
+            }
+            Some(State::Busy) => true,
+            Some(State::Unknown) | None => false,
+        });
+        let warn = blocked && !self.warned;
+        self.warned |= blocked;
+        warn
+    }
+
+    fn base(&self) -> String {
+        format!("krug-{}", self.block)
+    }
+
+    fn find_editor(&mut self) {
+        if probe(&self.main) == Some(true) {
+            return;
+        }
+        let base = self.base();
+        let labels = (1..=EDITOR_LABELS).map(|number| match number {
+            1 => base.clone(),
+            number => format!("{base}-{number}"),
+        });
+        let candidates: Vec<(String, Option<bool>)> = labels
+            .map(|label| {
+                let probed = probe(&label);
+                (label, probed)
+            })
+            .collect();
+        self.main = choose(&candidates).unwrap_or(base);
+    }
+
     pub fn open(&mut self, location: &OsStr, focus: bool) -> Result<()> {
+        self.find_editor();
         if send(&self.main, "\x1b")? && send(&self.main, &open_command(location))? {
             if focus {
                 let _ = rex(["focus", &self.main].map(OsStr::new));
@@ -41,7 +112,7 @@ impl Rex {
 
     pub fn open_below(&mut self, location: &OsStr, focus: bool) -> Result<()> {
         self.counter += 1;
-        let label = format!("{}-{}-{}", self.main, std::process::id(), self.counter);
+        let label = format!("{}-{}-{}", self.base(), std::process::id(), self.counter);
         while let Some(anchor) = self.stacked.last() {
             if self.split(anchor, "below", &label, &[OsStr::new(EDITOR), location], focus)?.is_ok() {
                 self.stacked.push(label);
@@ -57,7 +128,7 @@ impl Rex {
     }
 
     pub fn preview_state(&self, name: &str, path: &Path) -> Result<Option<PathBuf>> {
-        let label = format!("{}-{name}", self.main);
+        let label = format!("{}-{name}", self.base());
         let state = std::env::temp_dir().join(&label);
         let queue = preview::queue_path(&state);
         preview::request(&queue, path)?;
@@ -70,7 +141,7 @@ impl Rex {
     }
 
     pub fn run_below(&self, name: &str, command: &[&OsStr]) -> Result<()> {
-        let label = format!("{}-{name}", self.main);
+        let label = format!("{}-{name}", self.base());
         for anchor in self.stacked.iter().rev().chain([&self.main]) {
             if self.split(anchor, "below", &label, command, true)?.is_ok() {
                 return Ok(());
@@ -82,19 +153,20 @@ impl Rex {
         Ok(())
     }
 
-    pub fn reload_all(&self) -> bool {
+    pub fn reload_all(&mut self) -> bool {
+        changed(&mut self.watched);
+        self.pending = false;
+        self.stale.clear();
         let mut reloaded = false;
         for label in self.stacked.iter().chain([&self.main]) {
-            if matches!(send(label, "\x1b"), Ok(true)) {
-                reloaded |= matches!(send(label, ":reload-all\r"), Ok(true));
-            }
+            reloaded |= reload(label);
         }
         reloaded
     }
 
     pub fn close_all(&self) {
         for label in self.stacked.iter().chain([&self.main]) {
-            if matches!(send(label, "\x1b"), Ok(true)) {
+            if probe(label) != Some(false) && matches!(send(label, "\x1b"), Ok(true)) {
                 let _ = send(label, ":quit-all\r");
             }
         }
@@ -103,7 +175,7 @@ impl Rex {
     fn split_main(&self, location: &OsStr, focus: bool) -> Result<()> {
         let command = [OsStr::new(EDITOR), location];
         for name in ["preview", "openapi", "diff"] {
-            let anchor = format!("{}-{name}", self.main);
+            let anchor = format!("{}-{name}", self.base());
             if self.split(&anchor, "above", &self.main, &command, focus)?.is_ok() {
                 return Ok(());
             }
@@ -135,6 +207,66 @@ impl Rex {
         args.extend(command);
         rex(args)
     }
+}
+
+fn reload(label: &str) -> bool {
+    probe(label) != Some(false)
+        && matches!(send(label, "\x1b"), Ok(true))
+        && matches!(send(label, ":reload-all\r"), Ok(true))
+}
+
+fn probe(label: &str) -> Option<bool> {
+    let output = Command::new("rex")
+        .args(["block", "call", "-b", label, "process"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    runs_editor(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn runs_editor(process: &str) -> Option<bool> {
+    let process: serde_json::Value = serde_json::from_str(process).ok()?;
+    let foreground = process.get("foreground")?;
+    let name = foreground.get("name")?.as_str()?;
+    let invoked = foreground
+        .get("argv0")
+        .and_then(|argv0| argv0.as_str())
+        .and_then(|argv0| Path::new(argv0).file_name())
+        .and_then(|name| name.to_str());
+    Some(EDITOR_NAMES.contains(&name) || invoked.is_some_and(|name| EDITOR_NAMES.contains(&name)))
+}
+
+fn choose(candidates: &[(String, Option<bool>)]) -> Option<String> {
+    let running = candidates.iter().find(|(_, probed)| *probed == Some(true));
+    let free = candidates.iter().find(|(_, probed)| probed.is_none());
+    running.or(free).map(|(label, _)| label.clone())
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
+}
+
+fn changed(watched: &mut HashMap<PathBuf, Option<SystemTime>>) -> bool {
+    let mut changed = false;
+    for (path, seen) in watched {
+        let now = modified(path);
+        changed |= now != *seen;
+        *seen = now;
+    }
+    changed
+}
+
+fn capture(label: &str) -> Option<String> {
+    let output = Command::new("rex")
+        .args(["capture", "-b", label, "--trim"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn send(label: &str, text: &str) -> Result<bool> {
@@ -180,6 +312,75 @@ fn quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notices_changes_to_watched_files_once() {
+        let root = crate::tree::tests::fixture("watch");
+        let path = root.join("b.txt");
+        let mut watched = HashMap::from([(path.clone(), modified(&path))]);
+        assert!(!changed(&mut watched));
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+        assert!(changed(&mut watched));
+        assert!(!changed(&mut watched));
+        std::fs::remove_file(&path).unwrap();
+        assert!(changed(&mut watched));
+        assert!(!changed(&mut watched));
+    }
+
+    #[test]
+    fn notices_changes_to_the_git_changed_files_after_the_first_load() {
+        let root = crate::tree::tests::fixture("watch-git");
+        let (a, b) = (root.join("A.txt"), root.join("b.txt"));
+        let mut rex = Rex {
+            block: String::new(),
+            cwd: root.clone(),
+            main: String::new(),
+            stacked: Vec::new(),
+            counter: 0,
+            watched: HashMap::new(),
+            changes: None,
+            pending: false,
+            stale: HashSet::new(),
+            warned: false,
+        };
+        rex.watch_changes([a.as_path()].into_iter());
+        assert!(!rex.pending);
+        rex.watch_changes([a.as_path()].into_iter());
+        assert!(!rex.pending);
+        rex.watch_changes([a.as_path(), b.as_path()].into_iter());
+        assert!(std::mem::take(&mut rex.pending));
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&b).unwrap().set_modified(later).unwrap();
+        rex.watch_changes([a.as_path(), b.as_path()].into_iter());
+        assert!(std::mem::take(&mut rex.pending));
+        rex.watch_changes([a.as_path()].into_iter());
+        assert!(std::mem::take(&mut rex.pending));
+        rex.watch_changes([a.as_path()].into_iter());
+        assert!(!rex.pending);
+    }
+
+    #[test]
+    fn recognizes_helix_from_the_foreground_process() {
+        let process = |foreground: &str| format!(r#"{{"child":{{"name":"zsh"}},"foreground":{foreground}}}"#);
+        assert_eq!(runs_editor(&process(r#"{"pid":1,"name":"hx","path":"/opt/homebrew/bin/hx"}"#)), Some(true));
+        assert_eq!(runs_editor(&process(r#"{"pid":1,"name":"zsh","argv0":"-zsh"}"#)), Some(false));
+        assert_eq!(runs_editor(&process(r#"{"pid":1,"name":"wrapper","argv0":"/usr/local/bin/hx"}"#)), Some(true));
+        assert_eq!(runs_editor(&process("null")), None);
+        assert_eq!(runs_editor(""), None);
+    }
+
+    #[test]
+    fn prefers_a_running_helix_then_an_unused_label() {
+        let candidates = |probed: [Option<bool>; 3]| {
+            ["krug-1", "krug-1-2", "krug-1-3"].map(String::from).into_iter().zip(probed).collect::<Vec<_>>()
+        };
+        assert_eq!(choose(&candidates([None, None, None])).unwrap(), "krug-1");
+        assert_eq!(choose(&candidates([Some(false), None, None])).unwrap(), "krug-1-2");
+        assert_eq!(choose(&candidates([Some(false), Some(true), None])).unwrap(), "krug-1-2");
+        assert_eq!(choose(&candidates([None, Some(true), None])).unwrap(), "krug-1-2");
+        assert_eq!(choose(&candidates([Some(false), Some(false), Some(false)])), None);
+    }
 
     #[test]
     fn open_command_quotes_only_when_needed() {

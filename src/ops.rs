@@ -42,6 +42,36 @@ pub fn delete(path: &Path) -> Result<(), String> {
     result.map_err(text)
 }
 
+pub fn stage(root: &Path, path: &Path) -> Result<(), String> {
+    git(root, &["add", "--"], path)
+}
+
+pub fn unstage(root: &Path, path: &Path) -> Result<(), String> {
+    git(root, &["restore", "--staged", "--"], path)
+}
+
+pub fn discard(root: &Path, path: &Path) -> Result<(), String> {
+    git(root, &["restore", "--source=HEAD", "--staged", "--worktree", "--"], path)
+}
+
+fn git(root: &Path, args: &[&str], path: &Path) -> Result<(), String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .arg(path)
+        .output()
+        .map_err(|error| format!("git を実行できません: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .last()
+        .unwrap_or("git が失敗しました")
+        .to_string())
+}
+
 pub fn trash(path: &Path) -> Result<(), String> {
     match Command::new("trash").arg(path).output() {
         Ok(output) if output.status.success() => return Ok(()),
@@ -141,6 +171,45 @@ fn text(error: io::Error) -> String {
 mod tests {
     use super::*;
     use crate::tree::tests::fixture;
+
+    #[test]
+    fn stages_unstages_and_discards_changes() {
+        use crate::git::{GitStatus, Stage};
+
+        let root = fixture("git-ops");
+        fs::remove_dir_all(root.join(".git")).unwrap();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["-c", "user.name=krug", "-c", "user.email=krug@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        run(&["add", "b.txt"]);
+        run(&["commit", "-q", "-m", "first"]);
+        let path = root.join("b.txt");
+        let stage_of = || GitStatus::load(&root).unwrap().stage(&path);
+
+        fs::write(&path, "changed").unwrap();
+        assert_eq!(stage_of(), Some(Stage::Unstaged));
+        stage(&root, &path).unwrap();
+        assert_eq!(stage_of(), Some(Stage::Staged));
+        fs::write(&path, "changed again").unwrap();
+        assert_eq!(stage_of(), Some(Stage::Partial));
+        stage(&root, &path).unwrap();
+        unstage(&root, &path).unwrap();
+        assert_eq!(stage_of(), Some(Stage::Unstaged));
+        stage(&root, &path).unwrap();
+        discard(&root, &path).unwrap();
+        assert_eq!(stage_of(), None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        assert!(discard(&root, &root.join("A.txt")).is_err());
+    }
 
     #[test]
     fn resolves_only_plain_relative_names() {

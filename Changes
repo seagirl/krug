@@ -1,5 +1,13 @@
 Revision history for krug
 
+0.1.5 2027-01-01
+
+    - add g o to list recently opened files, newest first
+    - add Ctrl+s to stage or unstage and Ctrl+d to discard changes in the changed files list, with marks for staged files
+    - preview images with mdroll (m, Enter, or click) instead of opening them in Helix; SVG previews with m only
+    - open a new Helix pane instead of typing into the editor pane when it no longer runs Helix
+    - reload Helix automatically when a file with git changes or a file opened from krug changes on disk, unless Helix has unsaved changes or is not in normal mode
+
 0.1.4 2026-12-25
 
     - preview Markdown with mdroll when it is installed, falling back to glow

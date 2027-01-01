@@ -1,6 +1,7 @@
 mod app;
 mod clipboard;
 mod git;
+mod helix;
 mod history;
 mod icons;
 mod input;
@@ -39,6 +40,7 @@ use crate::tree::Tree;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const UNSAVED: &str = " Helix に未保存の編集があるため読み直していません（g r で読み直し）";
 
 struct Screen {
     terminal: DefaultTerminal,
@@ -187,6 +189,18 @@ fn run(
                     Action::Redraw
                 }
             },
+            Action::Open(target) if preview::is_image(&target.path) => {
+                match preview::check(&target.path) {
+                    Ok(()) => {
+                        app.search.visit(&target.path);
+                        Action::Preview(target.path)
+                    }
+                    Err(message) => {
+                        app.notice = Some(format!(" {message}"));
+                        Action::Redraw
+                    }
+                }
+            }
             action => action,
         };
 
@@ -208,9 +222,11 @@ fn run(
                 dirty = true;
             }
             Action::Open(target) => {
+                app.search.visit(&target.path);
                 let location = rex::location(&target.path, target.line);
                 match rex {
                     Some(rex) => {
+                        rex.watch(&target.path);
                         let result = if target.below {
                             rex.open_below(&location, target.focus)
                         } else {
@@ -229,7 +245,7 @@ fn run(
                 }
             }
             Action::Reload => {
-                let reloaded = rex.as_ref().is_some_and(Rex::reload_all);
+                let reloaded = rex.as_mut().is_some_and(Rex::reload_all);
                 app.notice = Some(if reloaded {
                     " Helix を読み直しました".to_string()
                 } else {
@@ -274,12 +290,21 @@ fn run(
             refreshed_at = Instant::now();
             dirty = true;
         }
+        let mut loaded = false;
         if let Ok(status) = rx.try_recv() {
             git.pending = false;
             if let Some(status) = status {
+                if let Some(rex) = rex {
+                    rex.watch_changes(status.changed_files());
+                    loaded = true;
+                }
                 app.set_git(status);
                 dirty = true;
             }
+        }
+        if (refresh || loaded) && rex.as_mut().is_some_and(Rex::sync) {
+            app.notice = Some(UNSAVED.to_string());
+            dirty = true;
         }
     }
 }

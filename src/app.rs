@@ -6,7 +6,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
-use crate::git::GitStatus;
+use crate::git::{GitStatus, Kind, Stage};
 use crate::input::Input;
 use crate::keymap::{Command, Keymap, Scope};
 use crate::list::ListView;
@@ -45,6 +45,7 @@ pub enum Prompt {
     Trash { paths: Vec<PathBuf> },
     Delete { paths: Vec<PathBuf> },
     Move { paths: Vec<PathBuf>, dir: PathBuf },
+    Discard { path: PathBuf },
 }
 
 pub struct Drag {
@@ -60,6 +61,7 @@ impl Prompt {
             Self::Trash { .. } => "ゴミ箱へ移動できません",
             Self::Delete { .. } => "削除できません",
             Self::Move { .. } => "移動できません",
+            Self::Discard { .. } => "変更を破棄できません",
         }
     }
 }
@@ -269,7 +271,7 @@ impl App {
             return Action::Redraw;
         }
         self.search.remember();
-        self.searching = self.search.mode != Mode::Name && !path.is_dir();
+        self.searching = matches!(self.search.mode, Mode::Content | Mode::Changes) && !path.is_dir();
         self.reveal(&path);
         if path.is_dir() {
             return Action::Redraw;
@@ -398,8 +400,12 @@ impl App {
         let Some(row) = self.selected() else {
             return Action::Ignored;
         };
-        if row.is_dir || !crate::preview::supports(&row.path) {
-            self.notice = Some(" Markdown か OpenAPI のファイルではありません".to_string());
+        let checked = match row.is_dir {
+            true => Err("フォルダはプレビューできません"),
+            false => crate::preview::check(&row.path),
+        };
+        if let Err(message) = checked {
+            self.notice = Some(format!(" {message}"));
             return Action::Redraw;
         }
         Action::Preview(row.path.clone())
@@ -451,7 +457,12 @@ impl App {
                     }
                 }
             },
-            Some(Prompt::Trash { .. } | Prompt::Delete { .. } | Prompt::Move { .. }) => match code {
+            Some(
+                Prompt::Trash { .. }
+                | Prompt::Delete { .. }
+                | Prompt::Move { .. }
+                | Prompt::Discard { .. },
+            ) => match code {
                 KeyCode::Char('y' | 'Y') => return self.submit(),
                 _ => self.prompt = None,
             },
@@ -486,6 +497,7 @@ impl App {
             Prompt::Move { paths, dir } => paths
                 .iter()
                 .try_fold(None, |_, path| ops::transfer(path, dir, true).map(Some)),
+            Prompt::Discard { path } => ops::discard(self.tree.root(), path).map(|()| None),
         };
         let removal = matches!(
             prompt,
@@ -518,6 +530,50 @@ impl App {
         self.git = git;
     }
 
+    fn changed_path(&mut self) -> Option<PathBuf> {
+        if self.search.mode != Mode::Changes {
+            return None;
+        }
+        let path = self.search.selected().map(|hit| self.search.path_of(hit));
+        if path.is_none() {
+            self.notice = Some(" 変更ファイルがありません".to_string());
+        }
+        path
+    }
+
+    fn toggle_stage(&mut self) -> Action {
+        let Some(path) = self.changed_path() else {
+            return Action::Redraw;
+        };
+        let root = self.tree.root();
+        let (result, done) = match self.git.stage(&path) {
+            Some(Stage::Staged) => (ops::unstage(root, &path), " ステージを解除しました"),
+            _ => (ops::stage(root, &path), " ステージしました"),
+        };
+        match result {
+            Ok(()) => {
+                self.notice = Some(done.to_string());
+                Action::Refresh
+            }
+            Err(message) => {
+                self.notice = Some(format!(" git の操作に失敗しました: {message}"));
+                Action::Redraw
+            }
+        }
+    }
+
+    fn start_discard(&mut self) {
+        let Some(path) = self.changed_path() else {
+            return;
+        };
+        match self.git.kind(&path, path.is_dir()) {
+            Some(Kind::Untracked | Kind::Added) => {
+                self.notice = Some(" 新しいファイルは破棄できません（ツリーで削除してください）".to_string());
+            }
+            _ => self.prompt = Some(Prompt::Discard { path }),
+        }
+    }
+
     pub fn leave_focus(&mut self) {
         if self.searching {
             self.search.remember();
@@ -532,7 +588,9 @@ impl App {
     fn search_up(&mut self) {
         if self.search.recall.is_some() || self.search.view.cursor > 0 {
             self.move_by(-1);
-        } else if !self.search.start_recall(self.height) && self.search.mode != Mode::Changes {
+        } else if !self.search.start_recall(self.height)
+            && matches!(self.search.mode, Mode::Name | Mode::Content)
+        {
             self.notice = Some(" 検索履歴はありません".to_string());
         }
     }
@@ -637,7 +695,12 @@ impl App {
         }
         let confirming = matches!(
             self.prompt,
-            Some(Prompt::Trash { .. } | Prompt::Delete { .. } | Prompt::Move { .. })
+            Some(
+                Prompt::Trash { .. }
+                    | Prompt::Delete { .. }
+                    | Prompt::Move { .. }
+                    | Prompt::Discard { .. }
+            )
         );
         if matches!(key.code, KeyCode::Char(_))
             && key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
@@ -677,6 +740,8 @@ impl App {
                 KeyCode::PageUp => self.search_move(-page),
                 KeyCode::Backspace => self.search.pop(),
                 KeyCode::Char('u') if control => self.search.clear(),
+                KeyCode::Char('s') if control => return self.toggle_stage(),
+                KeyCode::Char('d') if control => self.start_discard(),
                 KeyCode::Char(c) if !control => self.search.push(c),
                 _ => return Action::Ignored,
             }
@@ -693,6 +758,10 @@ impl App {
                 }
                 ('g', KeyCode::Char('c')) => {
                     self.start_search(Mode::Changes);
+                    return Action::Redraw;
+                }
+                ('g', KeyCode::Char('o')) => {
+                    self.start_search(Mode::Recent);
                     return Action::Redraw;
                 }
                 ('g', KeyCode::Char('D')) => return Action::Diff,
@@ -1048,6 +1117,40 @@ mod tests {
         press(&mut app, KeyCode::Char('y'));
         assert!(!root.join("src").exists());
         assert_eq!(press(&mut app, KeyCode::Char('R')), Action::Refresh);
+    }
+
+    #[test]
+    fn lists_recent_files_and_asks_before_discarding_changes() {
+        let mut app = app("recent-app");
+        let root = app.tree.root().to_path_buf();
+        let control = |app: &mut App, c: char| {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+        };
+        app.search.history = History::new(Some(root.join("state")));
+        app.search.visit(&root.join("b.txt"));
+        app.search.visit(&root.join("src/main.rs"));
+        app.search.visit(Path::new("/elsewhere/x.txt"));
+
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('o'));
+        assert!(app.searching);
+        assert_eq!(app.search.mode, Mode::Recent);
+        let hits: Vec<&str> = app.search.hits.iter().map(|hit| hit.relative.as_str()).collect();
+        assert_eq!(hits, ["src/main.rs", "b.txt"]);
+        assert_eq!(app.search.view.cursor, 1);
+        assert_eq!(control(&mut app, 'd'), Action::Redraw);
+        assert!(app.prompt.is_none());
+        assert_eq!(press(&mut app, KeyCode::Enter), open(root.join("b.txt"), None, false));
+        assert!(!app.searching);
+
+        app.search.set_changes(vec!["b.txt".to_string()]);
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('c'));
+        control(&mut app, 'd');
+        assert!(matches!(&app.prompt, Some(Prompt::Discard { path }) if *path == root.join("b.txt")));
+        press(&mut app, KeyCode::Char('n'));
+        assert!(app.prompt.is_none());
+        assert!(app.searching);
     }
 
     #[test]

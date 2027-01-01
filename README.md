@@ -29,7 +29,7 @@ Rex の外で起動した場合は、その場で Helix を開き、終了する
 - [ripgrep](https://github.com/BurntSushi/ripgrep)（`rg`、検索。同上）
 - git（変更状態の表示）
 - leaf（`g D` の差分表示、任意）
-- [mdroll](https://github.com/tokuhirom/mdroll) か [glow](https://github.com/charmbracelet/glow)（`m` の Markdown プレビュー、任意。両方あれば mdroll を使う。mdroll は `PATH` か krug の実行ファイルと同じ場所から探す）
+- [mdroll](https://github.com/tokuhirom/mdroll) か [glow](https://github.com/charmbracelet/glow)（`m` の Markdown プレビュー、任意。両方あれば mdroll を使う。画像のプレビューは mdroll のみ。mdroll は `PATH` か krug の実行ファイルと同じ場所から探す）
 - [openapi-tui](https://github.com/zaghaghi/openapi-tui)（`m` の OpenAPI プレビュー、任意）
 - `trash` コマンド（任意。なければ `~/.Trash` へ直接移動します）
 
@@ -68,6 +68,7 @@ Rex のペインの中で起動すると、ファイルを開く操作が Rex �
 - Shift+Enter で開くと、Helix の下に新しいペインを作ります
 - Enter かクリックで開いた場合、フォーカスはツリーに残ります。Shift+Enter では新しいペインに移ります
 - krug を再起動しても、残っている Helix のペインをそのまま使います
+- そのペインで Helix 以外（シェルなど）が動いているときは、文字を送らずに新しい Helix のペインを作ります
 - `Q` で終了すると、krug が開いた Helix もまとめて閉じます
 
 ## キー操作
@@ -89,7 +90,7 @@ Rex のペインの中で起動すると、ファイルを開く操作が Rex �
 |---|---|
 | `Enter` | ファイルを開く（フォーカスはツリーに残す） / フォルダを開閉 |
 | `Shift+Enter` / `o` | 下のペインに開き、フォーカスを移す |
-| `m` | Markdown をプレビュー（Helix の下のペインに開く。mdroll があれば mdroll、なければ glow）。OpenAPI 3 の定義（`openapi:` で始まる YAML / JSON）は openapi-tui で開く |
+| `m` | Markdown をプレビュー（Helix の下のペインに開く。mdroll があれば mdroll、なければ glow）。OpenAPI 3 の定義（`openapi:` で始まる YAML / JSON）は openapi-tui で開く。画像（PNG / JPEG / GIF / WebP / SVG）は mdroll で表示する。SVG 以外の画像は `Enter` やクリックでも同じプレビューになる（SVG はテキストなので Helix で開く） |
 | クリック | 開く（フォーカスはツリーに残す） |
 | ドラッグ | フォルダへ移動（離すと確認が出ます。選択中のものはまとめて移動） |
 
@@ -99,11 +100,18 @@ Rex のペインの中で起動すると、ファイルを開く操作が Rex �
 |---|---|
 | `s` / `/` | ファイル名で検索 |
 | `S` | ファイルの内容を検索 |
+| `g o` | 最近開いたファイルの一覧（新しい順。1 つ前に開いたファイルにカーソルが合う） |
 | `g c` | git の変更ファイル一覧 |
+| `Ctrl+s` | 変更ファイル一覧で、ステージ / ステージ解除 |
+| `Ctrl+d` | 変更ファイル一覧で、変更を破棄して最後のコミットの内容に戻す（確認が出ます） |
 | `g D` | leaf で差分を見る |
-| `g r` | Helix で開いているファイルをディスクから読み直す（`:reload-all`） |
+| `g r` | Helix で開いているファイルをディスクから読み直す（`:reload-all`）。未保存の編集は捨てられる |
 
 検索中は文字を打つと絞り込み、`Enter` で開き、`Esc` でツリーに戻ります。内容検索と変更ファイル一覧は、ファイルを開いても一覧のまま残ります。
+
+変更ファイル一覧では、ステージ済みのファイルに `●`、一部だけステージ済みのファイルに `◐` が付きます。新しく作ったファイルは `Ctrl+d` では破棄できないので、ツリーで削除してください。
+
+最近開いたファイルは `~/.local/state/krug/recent-files` に新しいものから 300 件まで記録し、起動したフォルダの下にあるものだけを一覧に出します。
 
 #### 検索履歴
 
@@ -159,6 +167,17 @@ Rex のペインの中で起動すると、ファイルを開く操作が Rex �
 | `q` | 終了 |
 | `Q` | Helix も閉じて終了 |
 
+## 自動の読み直し
+
+git の差分があるファイルか、krug から開いたファイルが書き換えられると、Helix に読み直し（`:reload-all`）を自動で送ります。差分がなくなったとき（コミットや取り消し）も同じです。確認は5秒ごとと、krug にフォーカスが移ったときです。
+
+Helix のペインの表示を `rex capture` で読み取り、次のときは送りません。
+
+- 未保存の編集がある（ステータス行に `[+]`）: 読み直さずに krug の下の行で知らせます。ディスク側を採るなら `g r`、自分の編集を採るなら Helix で `:w!` です
+- インサートモード・セレクトモード・コマンド入力中: ノーマルモードに戻るまで待ちます
+
+判定に使うのは画面に出ているステータス行だけです。Helix の中で裏に回っているファイルの未保存の編集は検出できず、読み直しで失われます。
+
 ## キーバインドの追加
 
 `~/.config/krug/config.toml`（`XDG_CONFIG_HOME` があればその下の `krug/config.toml`）に書くと、キーを足せます。krug で `,` を押すと、このファイルを Helix で開きます（なければ例を入れて作ります）。元のキーもそのまま使えます。変更は krug を起動し直すと反映されます。
@@ -186,6 +205,8 @@ Rex のペインの中で起動すると、ファイルを開く操作が Rex �
 | `preview` | `m` |
 | `search` / `search_content` | `s` / `S` |
 | `changes` / `diff` / `reload_helix` | `g c` / `g D` / `g r` |
+| `recent` | `g o` |
+| `stage` / `discard` | `Ctrl+s` / `Ctrl+d`（変更ファイル一覧） |
 | `select` / `select_range` | `Space` / `v` |
 | `create` / `rename` | `a` / `r` |
 | `trash` / `delete` | `d` / `D` |

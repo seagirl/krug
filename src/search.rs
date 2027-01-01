@@ -16,6 +16,7 @@ pub enum Mode {
     Name,
     Content,
     Changes,
+    Recent,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +50,7 @@ pub struct Search {
     remembered: Option<(Mode, String)>,
     files: Vec<String>,
     changes: Vec<String>,
+    recent: Vec<String>,
     generation: u64,
     deadline: Option<Instant>,
 }
@@ -69,6 +71,7 @@ impl Search {
             remembered: None,
             files: Vec::new(),
             changes: Vec::new(),
+            recent: Vec::new(),
             generation: 0,
             deadline: None,
         }
@@ -93,7 +96,23 @@ impl Search {
                 let _ = tx.send(SearchEvent::Files(list_files(&root)));
             });
         }
+        if mode == Mode::Recent {
+            self.recent = self.history.recent(&self.root);
+        }
         self.filter();
+        if mode == Mode::Recent {
+            self.view.reset();
+            self.view.cursor = usize::from(self.query.is_empty() && self.hits.len() > 1);
+        }
+    }
+
+    pub fn visit(&mut self, path: &Path) {
+        if !path.starts_with(&self.root) {
+            return;
+        }
+        if let Err(error) = self.history.visit(path) {
+            self.error = Some(format!("開いたファイルの記録を保存できません: {error}"));
+        }
     }
 
     pub fn set_changes(&mut self, changes: Vec<String>) {
@@ -226,7 +245,7 @@ impl Search {
         self.view.reset();
         self.error = None;
         match self.mode {
-            Mode::Name | Mode::Changes => self.filter(),
+            Mode::Name | Mode::Changes | Mode::Recent => self.filter(),
             Mode::Content => {
                 if self.query.chars().count() < MIN_CONTENT_QUERY {
                     self.hits.clear();
@@ -242,11 +261,12 @@ impl Search {
 
     fn filter(&mut self) {
         let files = match self.mode {
-            Mode::Name => &self.files,
-            Mode::Changes => &self.changes,
+            Mode::Name => filter_files(&self.files, &self.query),
+            Mode::Changes => filter_files(&self.changes, &self.query),
+            Mode::Recent => filter_in_order(&self.recent, &self.query),
             Mode::Content => return,
         };
-        self.hits = filter_files(files, &self.query)
+        self.hits = files
             .into_iter()
             .map(|relative| Hit {
                 relative,
@@ -338,6 +358,26 @@ fn parse_grep(output: &[u8]) -> Vec<Hit> {
     hits
 }
 
+fn filter_in_order(files: &[String], query: &str) -> Vec<String> {
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    let sensitive = query.chars().any(char::is_uppercase);
+    files
+        .iter()
+        .filter(|file| {
+            let lowered;
+            let haystack = if sensitive {
+                file.as_str()
+            } else {
+                lowered = file.to_lowercase();
+                lowered.as_str()
+            };
+            terms.iter().all(|term| haystack.contains(term))
+        })
+        .take(MAX_HITS)
+        .cloned()
+        .collect()
+}
+
 fn filter_files(files: &[String], query: &str) -> Vec<String> {
     let terms: Vec<&str> = query.split_whitespace().collect();
     if terms.is_empty() {
@@ -390,6 +430,15 @@ mod tests {
         assert_eq!(filter_files(&files(), "src ui"), ["src/ui.rs"]);
         assert_eq!(filter_files(&files(), "  ").len(), 5);
         assert!(filter_files(&files(), "zzz").is_empty());
+    }
+
+    #[test]
+    fn filters_recent_files_without_reordering() {
+        let recent = ["src/ui.rs", "docs/App Guide.md", "src/app.rs"].map(String::from);
+        assert_eq!(filter_in_order(&recent, ""), recent);
+        assert_eq!(filter_in_order(&recent, "app"), ["docs/App Guide.md", "src/app.rs"]);
+        assert_eq!(filter_in_order(&recent, "src rs"), ["src/ui.rs", "src/app.rs"]);
+        assert_eq!(filter_in_order(&recent, "App"), ["docs/App Guide.md"]);
     }
 
     #[test]

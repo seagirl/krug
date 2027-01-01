@@ -14,8 +14,16 @@ pub enum Kind {
     Ignored,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stage {
+    Unstaged,
+    Staged,
+    Partial,
+}
+
 #[derive(Default)]
 pub struct GitStatus {
+    stages: HashMap<PathBuf, Stage>,
     files: HashMap<PathBuf, Kind>,
     dirs: HashMap<PathBuf, Kind>,
     prefixes: Vec<(PathBuf, Kind)>,
@@ -67,6 +75,7 @@ impl GitStatus {
             let relative = relative.strip_suffix(b"/").unwrap_or(relative);
             let path = toplevel.join(OsStr::from_bytes(relative));
             if kind != Kind::Ignored {
+                status.stages.insert(path.clone(), stage(kind, x, y));
                 let mark = if kind == Kind::Conflict {
                     Kind::Conflict
                 } else {
@@ -91,6 +100,13 @@ impl GitStatus {
         status
     }
 
+    pub fn changed_files(&self) -> impl Iterator<Item = &Path> {
+        self.files
+            .iter()
+            .filter(|(_, kind)| **kind != Kind::Ignored)
+            .map(|(path, _)| path.as_path())
+    }
+
     pub fn changed(&self, root: &Path) -> Vec<String> {
         let prefixes = self.prefixes.iter().map(|(path, kind)| (path, kind));
         let mut paths: Vec<String> = self
@@ -105,6 +121,10 @@ impl GitStatus {
         paths.sort();
         paths.dedup();
         paths
+    }
+
+    pub fn stage(&self, path: &Path) -> Option<Stage> {
+        self.stages.get(path).copied()
     }
 
     pub fn kind(&self, path: &Path, is_dir: bool) -> Option<Kind> {
@@ -122,6 +142,14 @@ impl GitStatus {
             return self.dirs.get(path).copied();
         }
         None
+    }
+}
+
+fn stage(kind: Kind, x: u8, y: u8) -> Stage {
+    match (kind, x != b' ', y != b' ') {
+        (Kind::Untracked | Kind::Conflict, _, _) | (_, false, _) => Stage::Unstaged,
+        (_, true, false) => Stage::Staged,
+        (_, true, true) => Stage::Partial,
     }
 }
 
@@ -143,8 +171,16 @@ mod tests {
     #[test]
     fn parses_porcelain_output() {
         let top = Path::new("/repo");
-        let output = b" M src/app.rs\0A  src/new.rs\0R  lib/to.rs\0lib/from.rs\0?? notes/\0!! target/\0UU docs/a/b.md\0 D gone.txt\0";
+        let output = b" M src/app.rs\0A  src/new.rs\0R  lib/to.rs\0lib/from.rs\0?? notes/\0!! target/\0UU docs/a/b.md\0 D gone.txt\0MM both.rs\0";
         let status = GitStatus::parse(top, output);
+
+        assert_eq!(status.stage(Path::new("/repo/src/app.rs")), Some(Stage::Unstaged));
+        assert_eq!(status.stage(Path::new("/repo/src/new.rs")), Some(Stage::Staged));
+        assert_eq!(status.stage(Path::new("/repo/both.rs")), Some(Stage::Partial));
+        assert_eq!(status.stage(Path::new("/repo/notes")), Some(Stage::Unstaged));
+        assert_eq!(status.stage(Path::new("/repo/docs/a/b.md")), Some(Stage::Unstaged));
+        assert_eq!(status.stage(Path::new("/repo/target")), None);
+        assert_eq!(status.stage(Path::new("/repo/src/clean.rs")), None);
 
         assert_eq!(status.kind(Path::new("/repo/src/app.rs"), false), Some(Kind::Modified));
         assert_eq!(status.kind(Path::new("/repo/src/new.rs"), false), Some(Kind::Added));
@@ -166,7 +202,7 @@ mod tests {
 
         assert_eq!(
             status.changed(top),
-            ["docs/a/b.md", "gone.txt", "lib/to.rs", "notes", "src/app.rs", "src/new.rs"]
+["both.rs", "docs/a/b.md", "gone.txt", "lib/to.rs", "notes", "src/app.rs", "src/new.rs"]
         );
         assert_eq!(status.changed(Path::new("/repo/src")), ["app.rs", "new.rs"]);
     }

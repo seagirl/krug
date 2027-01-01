@@ -14,8 +14,46 @@ const OPENAPI: &str = "openapi-tui";
 const MARKDOWN_EXTENSIONS: [&str; 3] = ["md", "markdown", "mdx"];
 const OPENAPI_EXTENSIONS: [&str; 3] = ["yaml", "yml", "json"];
 
-pub fn supports(path: &Path) -> bool {
-    has_extension(path, &MARKDOWN_EXTENSIONS) || is_openapi(path)
+const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+
+const VECTOR_EXTENSIONS: [&str; 1] = ["svg"];
+
+pub fn is_image(path: &Path) -> bool {
+    has_extension(path, &IMAGE_EXTENSIONS)
+}
+
+fn is_picture(path: &Path) -> bool {
+    is_image(path) || has_extension(path, &VECTOR_EXTENSIONS)
+}
+
+pub fn check(path: &Path) -> Result<(), &'static str> {
+    check_with(path, || locate(MDROLL).is_some())
+}
+
+fn check_with(path: &Path, mdroll: impl FnOnce() -> bool) -> Result<(), &'static str> {
+    if is_picture(path) {
+        return if mdroll() { Ok(()) } else { Err("画像のプレビューには mdroll が必要です") };
+    }
+    if has_extension(path, &MARKDOWN_EXTENSIONS) || is_openapi(path) {
+        return Ok(());
+    }
+    Err("Markdown・OpenAPI・画像のファイルではありません")
+}
+
+fn image_page(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let target = path.to_string_lossy();
+    if target.contains([' ', '(', ')']) {
+        format!("![{name}](<{target}>)\n")
+    } else {
+        format!("![{name}]({target})\n")
+    }
+}
+
+fn write_image_page(path: &Path) -> Option<PathBuf> {
+    let page = std::env::temp_dir().join(format!("krug-image-{}.md", std::process::id()));
+    fs::write(&page, image_page(path)).ok()?;
+    Some(page)
 }
 
 pub fn pane(path: &Path) -> &'static str {
@@ -49,7 +87,10 @@ pub fn arguments(path: &Path, in_rex: bool) -> Vec<OsString> {
     if is_openapi(path) {
         return vec![OPENAPI.into(), "-i".into(), path.into()];
     }
-    arguments_with(locate(MDROLL), path, in_rex)
+    let page = is_picture(path)
+        .then(|| write_image_page(path))
+        .flatten();
+    arguments_with(locate(MDROLL), page.as_deref().unwrap_or(path), in_rex)
 }
 
 fn arguments_with(mdroll: Option<PathBuf>, path: &Path, in_rex: bool) -> Vec<OsString> {
@@ -146,10 +187,24 @@ mod tests {
         let plain = write("config.yml", "name: a\nnested:\n  openapi: no\n");
         let text = write("api.txt", "openapi: 3.0.3\n");
         let notes = write("Notes.MD", "");
+        let supports = |path: &Path| check_with(path, || false).is_ok();
         assert!(supports(&yaml) && supports(&json) && supports(&notes));
         assert!(!supports(&plain) && !supports(&text));
         assert_eq!([pane(&yaml), pane(&json), pane(&notes)], ["openapi", "openapi", "preview"]);
         assert_eq!(arguments(&yaml, true), ["openapi-tui".into(), "-i".into(), yaml.into_os_string()]);
+    }
+
+    #[test]
+    fn previews_images_through_a_markdown_page_when_mdroll_exists() {
+        let image = Path::new("/a/Shot.PNG");
+        assert!(check_with(image, || true).is_ok());
+        assert_eq!(check_with(image, || false), Err("画像のプレビューには mdroll が必要です"));
+        assert!(check_with(Path::new("/a/movie.mp4"), || true).is_err());
+        let vector = Path::new("/a/logo.svg");
+        assert!(check_with(vector, || true).is_ok() && !is_image(vector));
+        assert_eq!(pane(image), "preview");
+        assert_eq!(image_page(image), "![Shot.PNG](/a/Shot.PNG)\n");
+        assert_eq!(image_page(Path::new("/a/my shot (1).png")), "![my shot (1).png](</a/my shot (1).png>)\n");
     }
 
     #[test]

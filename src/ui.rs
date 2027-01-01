@@ -7,7 +7,7 @@ use ratatui::Frame;
 use std::path::{Path, PathBuf};
 
 use crate::app::{App, Drag, Prompt};
-use crate::git::Kind;
+use crate::git::{Kind, Stage};
 use crate::icons;
 use crate::input::Input;
 use crate::search::{Hit, Mode};
@@ -24,7 +24,7 @@ const HELP: &[(&str, &str)] = &[
     ("", "開く"),
     ("Enter", "開く（フォーカスはツリーに残す） / フォルダを開閉"),
     ("S-Enter / o", "下のペインに開いて移動"),
-    ("m", "Markdown / OpenAPI をプレビュー"),
+    ("m", "Markdown / OpenAPI / 画像をプレビュー"),
     ("クリック", "開く（フォーカスはツリーに残す）"),
     ("ドラッグ", "フォルダへ移動（離すと確認が出る）"),
     ("", "検索"),
@@ -32,7 +32,10 @@ const HELP: &[(&str, &str)] = &[
     ("S", "ファイルの内容を検索"),
     ("↑", "検索中、結果の先頭で押すと検索履歴"),
     ("C-e", "検索履歴の一覧で、履歴を Helix で編集"),
+    ("g o", "最近開いたファイルの一覧"),
     ("g c", "git の変更ファイル一覧"),
+    ("C-s", "変更ファイル一覧で、ステージ / ステージ解除"),
+    ("C-d", "変更ファイル一覧で、変更を破棄（確認あり）"),
     ("g D", "leaf で差分を見る"),
     ("g r", "Helix で開いているファイルを読み直す"),
     ("", "選択"),
@@ -102,7 +105,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     if app.searching {
         app.search.view.clamp(app.search.hits.len(), app.height);
-        frame.render_widget(Paragraph::new(search_header(app)), header);
+        let header_line = if app.prompt.is_some() { tree_header(app) } else { search_header(app) };
+        frame.render_widget(Paragraph::new(header_line), header);
         if let Some(recall) = &mut app.search.recall {
             recall.view.clamp(recall.entries.len(), app.height);
             let visible = recall.entries.iter().enumerate().skip(recall.view.offset);
@@ -122,12 +126,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .then(|| {
                     let path = app.search.path_of(hit);
                     let is_dir = path.is_dir();
-                    app.git.kind(&path, is_dir).map(|kind| (kind, is_dir))
+                    let stage = app.git.stage(&path).unwrap_or(Stage::Unstaged);
+                    app.git.kind(&path, is_dir).map(|kind| (kind, is_dir, stage))
                 })
                 .flatten();
             draw_hit(frame, hit, change, index == view.cursor, area);
         }
-        frame.render_widget(Paragraph::new(search_footer(app)), footer);
+        let footer_line = if app.prompt.is_some() { tree_footer(app) } else { search_footer(app) };
+        frame.render_widget(Paragraph::new(footer_line), footer);
         return;
     }
 
@@ -216,7 +222,7 @@ fn draw_row(
 fn draw_hit(
     frame: &mut Frame,
     hit: &Hit,
-    change: Option<(Kind, bool)>,
+    change: Option<(Kind, bool, Stage)>,
     selected: bool,
     area: Rect,
 ) {
@@ -224,24 +230,30 @@ fn draw_hit(
         Some((directory, name)) => (directory, name),
         None => ("", hit.relative.as_str()),
     };
-    let is_dir = change.is_some_and(|(_, is_dir)| is_dir);
+    let is_dir = change.is_some_and(|(_, is_dir, _)| is_dir);
     let (icon, icon_color) = if is_dir {
         icons::directory(false)
     } else {
         icons::file(name)
     };
     let name_style = match change {
-        Some((kind, _)) => Style::new().fg(kind_color(kind)),
+        Some((kind, _, _)) => Style::new().fg(kind_color(kind)),
         None => Style::new(),
     };
     let base = row_style(selected);
+    let stage = match change {
+        Some((_, _, Stage::Staged)) => Span::styled("●", Style::new().fg(Color::Green)),
+        Some((_, _, Stage::Partial)) => Span::styled("◐", Style::new().fg(Color::Yellow)),
+        _ => Span::raw(" "),
+    };
     let line = Line::from(vec![
-        Span::styled(format!(" {icon} "), Style::new().fg(icon_color)),
+        stage,
+        Span::styled(format!("{icon} "), Style::new().fg(icon_color)),
         Span::styled(name, name_style),
         Span::styled(format!("  {directory}"), Style::new().fg(Color::DarkGray)),
     ]);
     frame.render_widget(Paragraph::new(line).style(base), area);
-    if let Some((kind, _)) = change {
+    if let Some((kind, _, _)) = change {
         draw_badge(frame, kind, false, base, area);
     }
 }
@@ -361,6 +373,10 @@ fn tree_header(app: &App) -> Line<'_> {
             format!(" 移動しますか？ {} → {} (y/N)", name(paths), display_dir(root, dir)),
             bold.fg(Color::Yellow),
         ),
+        Prompt::Discard { path } => Line::styled(
+            format!(" 変更を破棄しますか？ {} (y/N)", name(std::slice::from_ref(path))),
+            bold.fg(Color::Red),
+        ),
     }
 }
 
@@ -385,13 +401,16 @@ fn tree_footer(app: &App) -> Line<'_> {
             return Line::styled(" 末尾に / を付けるとフォルダ  Enter: 作成  Esc: 取消", dim)
         }
         Some(Prompt::Rename { .. }) => return Line::styled(" Enter: 変更  Esc: 取消", dim),
-        Some(Prompt::Trash { .. } | Prompt::Delete { .. } | Prompt::Move { .. }) => {
-            return Line::styled(" y: 実行  それ以外のキー: 取消", dim)
-        }
+        Some(
+            Prompt::Trash { .. }
+            | Prompt::Delete { .. }
+            | Prompt::Move { .. }
+            | Prompt::Discard { .. },
+        ) => return Line::styled(" y: 実行  それ以外のキー: 取消", dim),
         None => {}
     }
     match app.pending {
-        Some('g') => return Line::styled(" g: 先頭へ  c: 変更ファイル一覧  D: leaf で差分  r: Helix を読み直す", dim),
+        Some('g') => return Line::styled(" g: 先頭へ  o: 最近開いたファイル  c: 変更ファイル  D: leaf で差分  r: Helix を読み直す", dim),
         Some(_) => {
             return Line::styled(" c: パス  d: フォルダのパス  f: ファイル名  n: 拡張子なしの名前", dim)
         }
@@ -412,6 +431,7 @@ fn search_header(app: &App) -> Line<'_> {
         Mode::Name => " 名前検索: ",
         Mode::Content => " 内容検索: ",
         Mode::Changes => " 変更ファイル: ",
+        Mode::Recent => " 最近開いたファイル: ",
     };
     let status = if search.busy {
         "  検索中…".to_string()
@@ -444,7 +464,11 @@ fn search_footer(app: &App) -> Line<'_> {
             Span::raw(text.as_str()),
         ]),
         _ => Line::styled(
-            " Enter: 開く  S-Enter: 下に開く  ↑↓: 選択（先頭で ↑: 履歴）  Esc: 戻る",
+            match search.mode {
+                Mode::Changes => " Enter: 開く  C-s: ステージ / 解除  C-d: 変更を破棄  Esc: 戻る",
+                Mode::Recent => " Enter: 開く  S-Enter: 下に開く  ↑↓: 選択  Esc: 戻る",
+                _ => " Enter: 開く  S-Enter: 下に開く  ↑↓: 選択（先頭で ↑: 履歴）  Esc: 戻る",
+            },
             Style::new().fg(Color::DarkGray),
         ),
     }
